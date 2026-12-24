@@ -49,7 +49,16 @@ module AgentAdmit
   #
   # When no scope is known the field is omitted (never null) and the hosted
   # audit row records "not reported". The local ScopeEnforcement checks
-  # remain unchanged -- defense in depth.
+  # remain as they were for a call without action money -- defense in depth;
+  # for a call that carried money they also refuse a scope other than the one
+  # declared here (1.16.0).
+  #
+  # Two of these middlewares on one request (in Rails the Railtie mounts one
+  # without options, and an app may add its own with options): since 1.16.0
+  # one mounted without scope_for, action_summary, action_money or
+  # report_outcome passes on, without a second verify and without touching
+  # the env, a call that another AgentAdmit middleware already verified on
+  # this request for the same token, method and path.
   #
   # An introspection response with active: true AND an error string is a
   # DENIAL: the token is valid but the authorization service refused this
@@ -147,11 +156,18 @@ module AgentAdmit
       if BEARER_AGENT_RE.match?(auth)
         # Strip the scheme prefix (case-insensitively) to get the bare token.
         token = auth.sub(/\Abearer /i, "")
+        # Mounted without options, behind an AgentAdmit middleware that
+        # already verified this very call: nothing to add, nothing to clear.
+        return @app.call(env) if plain? && RequestState.verified_call?(env, token)
+
         RequestState.clear_for_agent_pass(env, token)
 
         begin
-          scope = resolve_scope(env)
+          # The body is bounded and read before any of the app's callables
+          # runs, scope_for included: each gets the same bytes from the start.
           body = read_action_body(env)
+          offer_body(env, body)
+          scope = resolve_scope(env)
           summary = resolve_action_summary(env, body)
           money = resolve_action_money(env, body)
           offer_body(env, body)
@@ -184,6 +200,7 @@ module AgentAdmit
           end
           env["agentadmit.scope_used"] = scope if scope.is_a?(String) && !scope.empty?
           env["agentadmit.action_money_sent"] = true if money
+          env["agentadmit.verified_call"] = RequestState.verified_call_for(env, token)
         rescue RequestBodyError => e
           return json_error(e.status, e.code, e.message)
         rescue ActionMoneyOptionError => e
@@ -228,6 +245,10 @@ module AgentAdmit
       return @scope_for.call(env) if @scope_for.respond_to?(:call)
 
       @scope_for
+    end
+
+    def plain?
+      @scope_for.nil? && @action_summary.nil? && @action_money.nil? && !@report_outcome
     end
 
     def body_route?
@@ -332,6 +353,13 @@ module AgentAdmit
       # No raw bytes although a form was parsed from this request: there is
       # nothing to digest for the fields a money option would read.
       if bytes.empty? && money_route && parsed_form?(env)
+        raise RequestBodyError.unreadable(money: money_route)
+      end
+      # A copy of the body an earlier reader cached on the env (Rails keeps
+      # one under RAW_POST_DATA) that is not the bytes read here: a money
+      # option or the app could read data the digest does not cover.
+      cached = env["RAW_POST_DATA"]
+      if money_route && cached.is_a?(String) && cached.b != bytes
         raise RequestBodyError.unreadable(money: money_route)
       end
 

@@ -27,6 +27,7 @@ module AgentAdmit
       agentadmit.scope_used
       agentadmit.action_money_sent
       agentadmit.action_money_error
+      agentadmit.verified_call
     ].freeze
 
     # Written by CallerConsent. The binding is the SHA-256 of the agent token
@@ -42,6 +43,22 @@ module AgentAdmit
     # @return [String] what CallerConsent stores beside an external-agent verdict
     def binding_for(token)
       Digest::SHA256.hexdigest(token.to_s)
+    end
+
+    ##
+    # What an accepted verification of an agent call writes under
+    # `agentadmit.verified_call`: the token's digest, the method and the
+    # path. A later {Middleware} that was mounted without options (the one
+    # the Railtie adds) passes a call on unverified only when this record is
+    # of the same token, method and path.
+    #
+    def verified_call_for(env, token)
+      [binding_for(token), env["REQUEST_METHOD"], env["PATH_INFO"]].freeze
+    end
+
+    def verified_call?(env, token)
+      record = env["agentadmit.verified_call"]
+      record.is_a?(Array) && record == verified_call_for(env, token)
     end
 
     # Remove everything an earlier pass of either middleware left.

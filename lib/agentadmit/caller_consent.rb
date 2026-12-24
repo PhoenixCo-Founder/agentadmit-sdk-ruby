@@ -27,6 +27,14 @@ module AgentAdmit
   # `agentadmit.audit_row_id` and `agentadmit.consumed_receipt` of its own
   # verify call.
   #
+  # With AgentAdmit::Middleware behind it on a confirm-each-time route: give
+  # required_scope to only one of the two. This middleware sends no action
+  # summary, digest or money, so a confirmation asked for by its own scoped
+  # verify would not cover them, and the agent's single-use attestation would
+  # be spent here before the inner middleware's verify. Mount it without
+  # required_scope (consent only) and let the inner middleware declare the
+  # scope.
+  #
   #  - external_agent: an ag_at_ access token -> hosted introspection, which
   #    returns the external-agent consent verdict inline plus the granted
   #    scopes. Consent is evaluated BEFORE scope (a denied class must not
@@ -209,6 +217,7 @@ module AgentAdmit
       env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
       env["agentadmit.consent"] = consent
       env["agentadmit.consent_binding"] = RequestState.binding_for(token)
+      env["agentadmit.verified_call"] = RequestState.verified_call_for(env, token)
       if result.action_confirmation
         env["agentadmit.action_confirmation"] = result.action_confirmation
       end

@@ -747,7 +747,8 @@ class ActionMoneyRequestStateTest < Minitest::Test
     app = ->(env) { seen << env.dup; [200, {}, ["ok"]] }
     inner = AgentAdmit::Middleware.new(app, **middleware_options)
     inner.instance_variable_set(:@client, client_for(responses, requests))
-    outer = AgentAdmit::CallerConsent.new(inner, required_scope: "write:payments")
+    # The supported composition: consent only outside, the scope inside.
+    outer = AgentAdmit::CallerConsent.new(inner)
     outer.instance_variable_set(:@client, client_for(responses, requests))
     [outer, inner, seen]
   end
@@ -775,6 +776,145 @@ class ActionMoneyRequestStateTest < Minitest::Test
     %w[agentadmit.consent agentadmit.caller_class agentadmit.consent_binding].each do |key|
       refute seen.last.key?(key), key
     end
+  end
+
+  def test_consent_outside_and_money_inside_stage_and_spend_one_ceremony
+    block = { "action_session_id" => "asess_a", "action_session_url" => "https://agentadmit.com/x",
+              "expires_at" => "2026-12-24T00:00:00Z", "scope" => "write:payments" }.merge(money)
+    challenge = ok(active("error" => "confirmation_required", "confirmation" => block))
+    accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a",
+                                                    "consumed" => true }))
+    outer_requests = []
+    inner_requests = []
+    seen = []
+    inner = AgentAdmit::Middleware.new(->(env) { seen << env.dup; [200, {}, ["ok"]] },
+                                       scope_for: "write:payments",
+                                       action_money: ->(_env) { money })
+    inner.instance_variable_set(:@client, client_for([challenge, accepted], inner_requests))
+    outer = AgentAdmit::CallerConsent.new(inner)
+    outer.instance_variable_set(:@client, client_for(ok, outer_requests))
+
+    first = outer.call(env_for(body: "{}"))
+    assert_equal 403, first[0]
+    assert_equal "50.00", error_of(first)["confirmation"]["amount"]
+    assert_empty seen
+
+    retry_env = env_for(body: "{}", extra: { "HTTP_X_AGENTADMIT_ACTION_ATTESTATION" => "asess_a" })
+    assert_equal 200, outer.call(retry_env)[0]
+    outer_requests.each do |request|
+      body = JSON.parse(request.body)
+      refute body.key?("scope_used"), "the consent-only verify names no scope, so it stages and spends nothing"
+      assert_empty body.keys.grep(/action_(amount|currency|payee)|request_digest/)
+    end
+    inner_requests.each do |request|
+      body = JSON.parse(request.body)
+      assert_equal "write:payments", body["scope_used"]
+      assert_equal "50.00", body["action_amount"]
+      assert_equal "sha256:#{Digest::SHA256.hexdigest('{}')}", body["request_digest"]
+    end
+    assert_equal "asess_a", JSON.parse(inner_requests.last.body)["action_attestation_id"]
+    assert_equal({ "action_session_id" => "asess_a", "consumed" => true },
+                 seen.first["agentadmit.action_confirmation"])
+    assert_equal({ "granted" => true }, seen.first["agentadmit.consent"])
+  end
+
+  def two_middlewares(requests, configured_outside:)
+    seen = []
+    app = ->(env) { seen << env.dup; [200, {}, ["ok"]] }
+    accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a",
+                                                    "consumed" => true }))
+    options = { scope_for: "write:payments", action_money: ->(_env) { money } }
+    inner = AgentAdmit::Middleware.new(app, **(configured_outside ? {} : options))
+    outer = AgentAdmit::Middleware.new(inner, **(configured_outside ? options : {}))
+    [inner, outer].each { |m| m.instance_variable_set(:@client, client_for(accepted, requests)) }
+    [outer, inner, seen]
+  end
+
+  def test_a_middleware_without_options_passes_on_a_call_already_verified
+    requests = []
+    outer, inner, seen = two_middlewares(requests, configured_outside: true)
+    assert_equal 200, outer.call(env_for(body: "{}"))[0]
+    assert_equal 1, requests.length, "one verify"
+    env = seen.first
+    assert_equal true, env["agentadmit.action_money_sent"]
+    assert_equal "write:payments", env["agentadmit.scope_used"]
+    assert_equal({ "action_session_id" => "asess_a", "consumed" => true },
+                 env["agentadmit.action_confirmation"])
+
+    # Not the same call: another token, another path or another method is verified.
+    carried = env.select { |key, _| key.start_with?("agentadmit.") }
+    [{ token: "ag_at_changed" }, { extra: carried.merge("PATH_INFO" => "/api/other") },
+     { extra: carried.merge("REQUEST_METHOD" => "DELETE") }].each do |change|
+      before = requests.length
+      extra = carried.merge(change[:extra] || {})
+      assert_equal 200, inner.call(env_for(token: change[:token] || TOKEN, extra: extra))[0]
+      assert_equal before + 1, requests.length, change.inspect
+      refute seen.last.key?("agentadmit.action_money_sent"), change.inspect
+    end
+  end
+
+  def test_the_configured_middleware_decides_when_it_runs_second
+    requests = []
+    outer, _inner, seen = two_middlewares(requests, configured_outside: false)
+    assert_equal 200, outer.call(env_for(body: "{}"))[0]
+    assert_equal 2, requests.length
+    refute JSON.parse(requests.first.body).key?("scope_used")
+    assert_equal "50.00", JSON.parse(requests.last.body)["action_amount"]
+    assert_equal true, seen.first["agentadmit.action_money_sent"]
+    assert_equal "write:payments", seen.first["agentadmit.scope_used"]
+  end
+
+  def test_scope_for_runs_after_the_bounded_read_and_gets_the_same_bytes
+    ran = false
+    reading_scope = lambda do |env|
+      ran = true
+      env["rack.input"].read
+      "write:payments"
+    end
+    middleware, seen = build(ok, [], scope_for: reading_scope, max_body_bytes: 16,
+                                     action_money: ->(_env) { money })
+    assert_equal 413, middleware.call(env_for(body: "x" * 17))[0]
+    assert_equal 413, middleware.call(env_for(body: "x" * 17, length: nil))[0]
+    refute ran, "no callable runs for a body over the limit"
+    assert_empty seen
+
+    # A one-shot stream without a length: the scope callable reads it to its
+    # end and the digest, the money option and the app still get every byte.
+    pieces = ['{"a":', "1}"]
+    input = Object.new
+    input.define_singleton_method(:read) { |*_args| pieces.shift }
+    requests = []
+    read_by = {}
+    middleware, seen = build(
+      ok, requests,
+      scope_for: ->(env) { read_by[:scope] = env["rack.input"].read; "write:payments" },
+      action_summary: ->(env) { read_by[:summary] = env["rack.input"].read; "Pay" },
+      action_money: ->(env) { read_by[:money] = env["rack.input"].read; money }
+    )
+    assert_equal 200, middleware.call(env_for(input: input, length: nil))[0]
+    assert_equal "sha256:#{Digest::SHA256.hexdigest('{"a":1}')}", sent(requests)["request_digest"]
+    assert_equal({ scope: '{"a":1}', summary: '{"a":1}', money: '{"a":1}' }, read_by)
+    assert_equal '{"a":1}', seen.first[:body]
+  end
+
+  def test_a_cached_copy_of_the_body_that_is_not_the_bytes_read_is_refused_on_a_money_route
+    called = false
+    requests = []
+    cached = { "RAW_POST_DATA" => '{"amount":"50.00"}' }
+    middleware, seen = build(ok, requests, scope_for: "write:payments",
+                                           action_money: ->(_e) { called = true; money })
+    response = middleware.call(env_for(body: "", length: nil, extra: cached))
+    assert_equal 500, response[0]
+    assert_equal "server_error", error_of(response)["error"]
+    refute called
+    assert_empty requests
+    assert_empty seen
+    assert_equal 500, middleware.call(env_for(body: '{"amount":"60.00"}', extra: cached))[0]
+    assert_equal 200, middleware.call(env_for(body: '{"amount":"50.00"}', extra: cached))[0]
+
+    # Summary-only: as before 1.16.0.
+    middleware, = build(ok, requests, scope_for: "write:payments", action_summary: "Pay")
+    assert_equal 200, middleware.call(env_for(body: "", length: nil, extra: cached))[0]
   end
 
   def test_caller_consent_alone_publishes_the_row_and_binding_of_its_own_verify
