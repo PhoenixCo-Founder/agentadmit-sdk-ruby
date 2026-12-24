@@ -165,7 +165,10 @@ retries the same request with
 
 The SDK always forwards that header. A configured summary also causes the
 middleware to send a `sha256:` digest of the raw Rack body and the summary,
-then rewinds `rack.input` for the application. The hosted signature commits to
+and to hand your application the bytes it digested (since 1.16.0 as a fresh
+read-only `rack.input`; see the body notes in the next section). The summary
+is trimmed and cut to 200 UTF-16 code units, the unit the hosted limit is
+counted in, between characters. The hosted signature commits to
 the scope, method, endpoint, digest, and the words shown to the human.
 AgentAdmit does not verify the summary against the request.
 
@@ -188,6 +191,68 @@ relay the decline to the user and not retry unless the user asks; only the
 user can lift a decline, and after the hold ends a retry stages a fresh
 confirmation. A malformed `declined` block degrades to a generic 403 with no
 block.
+
+### Confirm each time: amount, currency and payee
+
+When a confirm-each-time call moves money, give the middleware the amount, its currency and the payee with an `action_money` option, next to the summary. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `nil` for a call that is not a payment, and no money fields are sent for it.
+
+```ruby
+# app/lib/confirm_hooks.rb
+# One middleware in front of two confirm-each-time routes: paying an invoice
+# and deleting records. Only the first one moves money.
+module ConfirmHooks
+  SCOPES = {
+    "/api/payments"      => "write:payments",
+    "/api/records/purge" => "delete:records"
+  }.freeze
+
+  def self.scope(env)
+    SCOPES[env["PATH_INFO"]]
+  end
+
+  def self.summary(env)
+    case scope(env)
+    when "write:payments" then "Pay invoice #{body(env)['invoice']}"
+    when "delete:records" then "Delete every record in #{body(env)['folder']}"
+    end
+  end
+
+  def self.money(env)
+    return nil unless scope(env) == "write:payments" # deleting records moves no money
+
+    data = body(env)
+    { "amount"   => data["amount_text"], # "50.00"
+      "currency" => data["currency"],    # "USD"
+      "payee"    => data["payee_name"] } # "Alex Rivera", or nil
+  end
+
+  def self.body(env)
+    JSON.parse(env["rack.input"].read)
+  end
+end
+
+# config/application.rb
+config.middleware.use AgentAdmit::Middleware,
+                      scope_for:      ->(env) { ConfirmHooks.scope(env) },
+                      action_summary: ->(env) { ConfirmHooks.summary(env) },
+                      action_money:   ->(env) { ConfirmHooks.money(env) }
+```
+
+The lambdas name `ConfirmHooks` inside their bodies, so the constant is looked up on each call and Rails code reloading in development gives them the current module. A lambda that captured the module in a variable at boot would keep calling the old one.
+
+- Each value is a String in one accepted form, and the SDK sends it exactly as you give it: nothing is trimmed, re-cased, rounded or converted. The currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY, `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters. Leave `payee` out, or give `nil`, when there is no payee. The App Owner Guide ("Amount, currency and payee") has the full rules.
+- A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient#verify` raises `AgentAdmit::ActionFieldsRejectedError` (`invalid_fields`, `description`; a subclass of `IntrospectionError`), and the middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token. The hosted description is on `description` for your own logs; the answer to the agent and the error's message carry the field names only. Before 1.16.0 this answer was a 502.
+- Return `nil` for an action without money. An option that raises, or that returns anything other than `nil`, an `AgentAdmit::ActionMoney`, or a Hash with `amount` and `currency` as non-empty Strings, an optional `payee` String and no other key (String or Symbol keys), fails the call with `AgentAdmit::ActionMoneyOptionError` (HTTP 500 `server_error` from the middleware), and so does a String that is not valid UTF-8 text. The call is not sent. Unlike a summary, the money is not left out silently. A number is refused, not converted: give `"50.00"`, not `50.0`. `ActionController::Parameters` is not a Hash: pick the three values out of it. The answer to the agent is a fixed sentence; what your code raised is on the error's `app_error` and on `env["agentadmit.action_money_error"]`, and not on the error's `cause`.
+- A middleware with a money option also sends the `sha256:` digest of the raw request body, as one with a summary does. The option is called once per call, and the same values go out on every rate-limit retry.
+- Money needs the scope the call exercises: give the middleware `scope_for` (a direct `verify(..., action_money:)` without `scope_used` raises before any request). In a Rails controller, enforce that same scope with `require_scope!` or `require_scope_if_agent!`: when a call carried money and the controller asks for another scope than the middleware declared (`env["agentadmit.scope_used"]`), the action is refused with HTTP 500 `server_error`.
+- On a middleware with a summary or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls your code: HTTP 413 `request_too_large`, and your app does not run. Your web server has received the body by then, so this bounds what the SDK holds, hashes and hands on; your server's own request limit still applies. A body that cannot be read whole (cut short, a `Content-Length` that does not match the bytes, a stream that fails or that an earlier middleware already consumed and that cannot be rewound) is refused too: HTTP 400 `invalid_request` with only a summary, HTTP 500 `server_error` with a money option. A middleware with only a summary has the limit and these checks since 1.16.0; before, such a body was verified without a digest.
+- The SDK reads the body once. It then sets `env["rack.input"]` to a read-only stream over the bytes it digested, afresh before your summary, before your money option and before your app, so each of them reads the whole body from its start, and the original stream does not have to be rewindable.
+- Rack leaves the raw bytes of a URL-encoded or multipart form in `rack.input`, so a form is digested like any other body. When an earlier middleware has parsed the form from a stream that cannot be rewound, no raw bytes are left. A request that declared a `Content-Length` is then refused as a body that cannot be read whole (above). One that declared none is refused with HTTP 500 on a middleware with a money option, and your option is not called; with only a summary it is verified as before 1.16.0, with the summary and without a digest. Mount `AgentAdmit::Middleware` ahead of the middleware that parses the form.
+- Direct callers pass `action_money:` to `IntrospectionClient#verify` (an `ActionMoney` or the same Hash); the same checks run before any request. If your app subclasses `IntrospectionClient` and overrides `verify`, add the `action_money:` keyword: the middleware passes it only on a call that carries money, and an override without it raises `ArgumentError` on such a call.
+- On the retry, give the same three values: a retry whose values differ is refused with `attestation_status: "action_mismatch"`.
+- The `confirmation` and `declined` blocks carry `amount`, `currency` and `payee` as Strings when the action has them, and are unchanged when it has none.
+- Since 1.16.0 each AgentAdmit middleware removes the `agentadmit.*` keys an earlier AgentAdmit middleware left on the env before it verifies and before your callables run, so `agentadmit.audit_row_id`, `agentadmit.action_confirmation` and the other agent keys are those of the middleware that verified last, also after a refusal. A middleware that finds no agent token removes what an agent call left. `agentadmit.consent` and `agentadmit.caller_class`, which `AgentAdmit::CallerConsent` sets, stay through a later `AgentAdmit::Middleware` only when it sees the same agent token the verdict was decided for. `CallerConsent` verifies every request that carries an agent token as an external agent, whatever a `classify_caller` override returns, and answers HTTP 500 when an override calls a request without one an external agent. It takes no `action_money` option, as it takes no summary: put `AgentAdmit::Middleware` on a route that reports money.
+- **The amount is the one you report.** AgentAdmit does not see the request itself, and the fields decide nothing: whether a call needs a confirmation is still the mark on the scope, and AgentAdmit sets no limit on the amount. Build the values from the same payload you are about to charge.
 
 ### Confirm each time: when the user has no passkey yet
 
@@ -329,7 +394,7 @@ The AgentAdmit Ruby SDK runs server-side and does not interact with app stores o
 - Manages connection lifecycle (create, revoke) using the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not transmit raw end-user PII (such as name, email, or device identifiers) -- each introspection request sends the opaque access token and your API key
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own -- each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (the scope the middleware declares, the request path without its query string, the HTTP method, the agent's confirmation header, and a digest of the body when a middleware has an action summary or a money option) and the values your app chooses to give it: the action summary text (trimmed and cut to at most 200 UTF-16 code units) and the action money amount, currency and payee (sent unchanged), both of which can name a person
 - Does not perform passive background telemetry or analytics -- network calls occur only during active token validation
 - Does not maintain its own persistent local storage
 

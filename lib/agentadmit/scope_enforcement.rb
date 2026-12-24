@@ -27,6 +27,8 @@ module AgentAdmit
         return
       end
 
+      return if agentadmit_money_scope_refused?(scope)
+
       scopes = request.env["agentadmit.scopes"] || []
       unless scopes.include?(scope)
         render json: {
@@ -43,6 +45,7 @@ module AgentAdmit
     #
     def require_scope_if_agent!(scope)
       return unless request.env["agentadmit.auth_type"] == "agent"
+      return if agentadmit_money_scope_refused?(scope)
 
       scopes = request.env["agentadmit.scopes"] || []
       unless scopes.include?(scope)
@@ -53,6 +56,28 @@ module AgentAdmit
           message: "This action requires '#{scope}' scope."
         }, status: :forbidden
       end
+    end
+
+    ##
+    # SDK 1.16.0. A call that carried action money was verified, and a
+    # confirmation asked for, under the scope the middleware declared
+    # (env["agentadmit.scope_used"]). When the scope this action enforces is
+    # another one, the money was reported under a scope the action does not
+    # use: an integration fault. The action is refused with HTTP 500
+    # `server_error` rather than run on a confirmation decided for another
+    # scope.
+    #
+    # @return [Boolean] true when the refusal was rendered
+    #
+    def agentadmit_money_scope_refused?(scope)
+      return false unless request.env["agentadmit.action_money_sent"] == true
+      return false if request.env["agentadmit.scope_used"] == scope
+
+      render json: {
+        error: "server_error",
+        error_description: "Action money was reported under another scope than this action enforces."
+      }, status: :internal_server_error
+      true
     end
 
     ##

@@ -16,6 +16,17 @@ module AgentAdmit
   #     (agentadmit.caller_class, agentadmit.consent, plus the standard agent
   #     env variables on the external-agent path).
   #
+  # Since 1.16.0 every pass first removes the AgentAdmit keys an earlier pass
+  # left on the same env (see RequestState), before classify_non_agent or
+  # resolve_data_owner_id run. A request that carries an ag_at_ token is
+  # always verified as an external agent, whatever a classify_caller
+  # override returns; a request without one that an override classifies as
+  # an external agent is refused with HTTP 500. Beside an external-agent
+  # verdict the middleware stores `agentadmit.consent_binding` (the SHA-256
+  # of the token the verdict was decided for), and it publishes
+  # `agentadmit.audit_row_id` and `agentadmit.consumed_receipt` of its own
+  # verify call.
+  #
   #  - external_agent: an ag_at_ access token -> hosted introspection, which
   #    returns the external-agent consent verdict inline plus the granted
   #    scopes. Consent is evaluated BEFORE scope (a denied class must not
@@ -98,12 +109,26 @@ module AgentAdmit
     end
 
     def call(env)
+      # The credential is read once; what is verified and what the verdict
+      # is bound to are this one value.
+      auth = env["HTTP_AUTHORIZATION"]
+      auth = "" unless auth.is_a?(String)
+      RequestState.clear_all(env)
+
+      if BEARER_AGENT_RE.match?(auth)
+        env["agentadmit.caller_class"] = EXTERNAL_AGENT
+        return call_external_agent(env, auth.sub(/\Abearer /i, ""))
+      end
+
       caller_class = classify_caller(env)
+      unless [IN_APP_AI, HUMAN_SESSION].include?(caller_class)
+        # A request without an agent token cannot be an external agent.
+        return json_error(500, "server_error",
+                          "The caller could not be classified for this request.")
+      end
       env["agentadmit.caller_class"] = caller_class
 
       case caller_class
-      when EXTERNAL_AGENT
-        call_external_agent(env)
       when IN_APP_AI
         call_ledger_gated(env, IN_APP_AI, "in_app_ai",
                           "The data owner has not enabled in-app AI analysis.")
@@ -130,9 +155,7 @@ module AgentAdmit
     # (designed degraded mode), so an absent or malformed verdict is resolved
     # through the Consent Ledger, fail-closed -- never treated as a grant.
     #
-    def call_external_agent(env)
-      token = (env["HTTP_AUTHORIZATION"] || "").sub(/\Abearer /i, "")
-
+    def call_external_agent(env, token)
       begin
         # Declare the exact exercised scope in the same hosted round trip.
         # consent_first guarantees a denied caller class cannot learn scope
@@ -182,7 +205,10 @@ module AgentAdmit
       env["agentadmit.connection_id"] = result.connection_id
       env["agentadmit.agent_label"] = result.agent_label
       env["agentadmit.presence"] = result.presence
+      env["agentadmit.audit_row_id"] = result.audit_row_id
+      env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
       env["agentadmit.consent"] = consent
+      env["agentadmit.consent_binding"] = RequestState.binding_for(token)
       if result.action_confirmation
         env["agentadmit.action_confirmation"] = result.action_confirmation
       end

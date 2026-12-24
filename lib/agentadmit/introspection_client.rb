@@ -27,6 +27,14 @@ module AgentAdmit
     ATTESTATION_MAX = 120
     DIGEST_MAX      = 128
     SUMMARY_MAX     = 200
+    # A scope name is at most 120 characters; a call that carries action
+    # money must name one (SDK 1.16.0).
+    SCOPE_MAX       = 120
+    # Default limit for the request body {Middleware} reads on a route with
+    # an action summary or a money option (SDK 1.16.0): 10 MiB, the limit
+    # Go's net/http puts on a URL-encoded form body (net/http request.go,
+    # parsePostForm), which the Go SDK uses for the same read.
+    DEFAULT_MAX_ACTION_BODY_BYTES = 10 * 1024 * 1024
     OUTCOMES        = %w[executed failed unknown].freeze
     STATUS_CLASSES  = %w[1xx 2xx 3xx 4xx 5xx].freeze
 
@@ -174,7 +182,71 @@ module AgentAdmit
         # other value reads as if the key were missing (never coerced).
         enrollment = raw["enrollment_required"]
         confirmation["enrollment_required"] = enrollment if enrollment == true || enrollment == false
-        confirmation
+        copy_money_members(raw, confirmation)
+      end
+
+      # SDK 1.16.0: "amount", "currency" and "payee" are copied onto a typed
+      # confirmation or declined block only when the wire value is a String,
+      # so the block of an action without money is unchanged.
+      def copy_money_members(raw, block)
+        ActionMoney::KEYS.each { |key| block[key] = raw[key] if raw[key].is_a?(String) }
+        block
+      end
+
+      ##
+      # The app-supplied summary as it goes on the wire, or nil: trimmed and
+      # cut to SUMMARY_MAX UTF-16 code units (the unit of the hosted limit),
+      # between characters, with the cut end trimmed again so that capping a
+      # capped summary changes nothing. Only the start of the text is walked.
+      # A String that is not valid UTF-8 text gives nil (no summary).
+      #
+      # @param value [Object]
+      # @return [String, nil]
+      #
+      def cap_summary(value)
+        text = ActionMoney.wire_text(value)
+        return nil if text.nil?
+
+        text = text.strip
+        return nil if text.empty?
+
+        units = 0
+        kept = 0
+        cut = false
+        text.each_char do |char|
+          width = char.ord > 0xFFFF ? 2 : 1
+          if units + width > SUMMARY_MAX
+            cut = true
+            break
+          end
+          units += width
+          kept += 1
+        end
+        cut ? text[0, kept].rstrip : text
+      end
+
+      ##
+      # The typed error for a hosted HTTP 400 that refuses action fields, or
+      # nil for any other 400: `error` is "invalid_request" and
+      # `invalid_fields` is a non-empty list of Strings that are all action
+      # field names.
+      #
+      # @param body [String, nil] the raw response body
+      # @return [ActionFieldsRejectedError, nil]
+      #
+      def parse_action_fields_rejected(body)
+        data = begin
+          JSON.parse(body.to_s)
+        rescue JSON::ParserError, TypeError
+          nil
+        end
+        return nil unless data.is_a?(Hash) && data["error"] == "invalid_request"
+
+        fields = data["invalid_fields"]
+        return nil unless fields.is_a?(Array) && !fields.empty?
+        return nil unless fields.all? { |f| ActionFieldsRejectedError::ACTION_FIELD_NAMES.include?(f) }
+
+        ActionFieldsRejectedError.new(fields.uniq, description: data["error_description"])
       end
 
       ##
@@ -193,14 +265,17 @@ module AgentAdmit
                           .all? { |key| raw[key].is_a?(String) }
 
         nullable = ->(value) { value.is_a?(String) ? value : nil }
-        { "action_session_id" => raw["action_session_id"],
+        declined = {
+          "action_session_id" => raw["action_session_id"],
           "declined_at"       => raw["declined_at"],
           "hold_until"        => raw["hold_until"],
           "scope"             => raw["scope"],
           "method"            => nullable.call(raw["method"]),
           "endpoint"          => nullable.call(raw["endpoint"]),
           "request_digest"    => nullable.call(raw["request_digest"]),
-          "summary"           => nullable.call(raw["summary"]) }
+          "summary"           => nullable.call(raw["summary"])
+        }
+        copy_money_members(raw, declined)
       end
 
       ##
@@ -329,7 +404,17 @@ module AgentAdmit
     #   confirmation page and committed into the signature. Trimmed and
     #   capped at 200 characters. AgentAdmit does not verify the summary
     #   against the request; it proves what the human was shown.
+    # @param action_money [ActionMoney, Hash, nil] SDK 1.16.0: the amount,
+    #   currency and payee your app reports for a confirm-each-time action
+    #   that moves money, sent as action_amount, action_currency and
+    #   action_payee exactly as given (see {ActionMoney}). Only nil means no
+    #   money. Needs scope_used. The amount is the one your app reports.
     # @return [IntrospectionResult]
+    # @raise [ActionMoneyOptionError] if action_money is not nil, an
+    #   ActionMoney or a well-formed Hash, or is given without a scope; no
+    #   request is made
+    # @raise [ActionFieldsRejectedError] if the hosted service refused an
+    #   action field (HTTP 400 invalid_request naming only action fields)
     # @raise [InvalidTokenError] if validation fails
     # @raise [ActiveDenialError] (incl. {InsufficientScopeError},
     #   {BoundExceededError}, {ConfirmationRequiredError}) if the response is
@@ -339,10 +424,27 @@ module AgentAdmit
     # @raise [RateLimitError] if rate-limited and retries exhausted
     #
     def verify(token, scope_used: nil, endpoint: nil, method: nil, consent_first: false,
-               action_attestation_id: nil, request_digest: nil, action_summary: nil)
+               action_attestation_id: nil, request_digest: nil, action_summary: nil,
+               action_money: nil)
       unless token.start_with?(@config.token_prefix_access)
         raise InvalidTokenError, "Not an AgentAdmit access token"
       end
+
+      # Read once, before any request: the same values go out on every
+      # rate-limit retry. Money needs the scope the call exercises.
+      money = ActionMoney.from(action_money)
+      if money && !(scope_used.is_a?(String) && !scope_used.strip.empty? &&
+                    scope_used.length <= SCOPE_MAX)
+        raise ActionMoneyOptionError.new(:no_scope)
+      end
+
+      payload = JSON.generate(
+        build_verify_body(token, scope_used: scope_used, endpoint: endpoint, method: method,
+                                 consent_first: consent_first,
+                                 action_attestation_id: action_attestation_id,
+                                 request_digest: request_digest,
+                                 action_summary: action_summary, money: money)
+      )
 
       max_retries = @config.respond_to?(:max_retries) ? @config.max_retries.to_i : 3
       delay_ms    = 1000 # initial backoff in milliseconds
@@ -352,12 +454,7 @@ module AgentAdmit
       http = build_http(uri)
 
       (0..max_retries).each do |attempt|
-        request = build_request(uri, token, scope_used: scope_used,
-                                endpoint: endpoint, method: method,
-                                consent_first: consent_first,
-                                action_attestation_id: action_attestation_id,
-                                request_digest: request_digest,
-                                action_summary: action_summary)
+        request = build_request(uri, payload)
 
         begin
           response = http.request(request)
@@ -414,7 +511,13 @@ module AgentAdmit
         unless (200..299).cover?(status)
           if status == 401
             data = JSON.parse(response.body) rescue {}
-            raise InvalidTokenError, data["error_description"] || "Token validation failed"
+            description = data.is_a?(Hash) ? data["error_description"] : nil
+            description = "Token validation failed" unless description.is_a?(String) && !description.empty?
+            raise InvalidTokenError, description
+          end
+          if status == 400
+            rejected = self.class.parse_action_fields_rejected(response.body)
+            raise rejected if rejected
           end
           raise IntrospectionError, "Verification service returned #{response.code}"
         end
@@ -425,10 +528,12 @@ module AgentAdmit
         rescue JSON::ParserError
           raise IntrospectionError, "Introspection response is not valid JSON"
         end
+        raise IntrospectionError, "Introspection response is not a JSON object" unless data.is_a?(Hash)
 
         # active must be strictly true (boolean).
         unless data["active"] == true
-          reason = data["error"] || "invalid_token"
+          reason = data["error"]
+          reason = "invalid_token" unless reason.is_a?(String) && !reason.empty?
           raise InvalidTokenError.new("Token is not active: #{reason}", code: reason)
         end
 
@@ -763,15 +868,24 @@ module AgentAdmit
     #
     # Confirm-each-time (1.11.0) adds three more optional fields under the
     # same rule: action_attestation_id (<=120), request_digest (<=128) and
-    # action_summary (trimmed, <=200).
+    # action_summary (trimmed, <=200 UTF-16 code units). SDK 1.16.0 adds
+    # action_amount, action_currency and action_payee from an ActionMoney,
+    # exactly as given.
     #
-    def build_request(uri, token, scope_used: nil, endpoint: nil, method: nil,
-                      consent_first: false, action_attestation_id: nil,
-                      request_digest: nil, action_summary: nil)
+    # The body is built once per verify call; every rate-limit retry sends
+    # the same bytes.
+    #
+    def build_request(uri, payload)
       req = Net::HTTP::Post.new(uri.path)
       req["Authorization"] = "Bearer #{@config.api_key}"
       req["Content-Type"]  = "application/json"
+      req.body = payload
+      req
+    end
 
+    def build_verify_body(token, scope_used: nil, endpoint: nil, method: nil,
+                          consent_first: false, action_attestation_id: nil,
+                          request_digest: nil, action_summary: nil, money: nil)
       body = { token: token }
       scope = presence_of(scope_used)
       body[:scope_used] = scope if scope
@@ -785,11 +899,11 @@ module AgentAdmit
       body[:action_attestation_id] = attestation[0, ATTESTATION_MAX] if attestation
       digest = presence_of(request_digest)
       body[:request_digest] = digest[0, DIGEST_MAX] if digest
-      summary = trimmed_presence_of(action_summary)
-      body[:action_summary] = summary[0, SUMMARY_MAX] if summary
+      summary = self.class.cap_summary(action_summary)
+      body[:action_summary] = summary if summary
+      money&.to_verify_fields&.each { |name, value| body[name.to_sym] = value }
 
-      req.body = JSON.generate(body)
-      req
+      body
     end
 
     # The value when it is a non-empty String, else nil (field omitted).
