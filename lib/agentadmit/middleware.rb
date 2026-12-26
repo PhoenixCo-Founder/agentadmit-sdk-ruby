@@ -172,6 +172,7 @@ module AgentAdmit
           case RequestState.take_verified_call(self, env, token)
           when :pass_on then return @app.call(env)
           when :refuse
+            RequestState.clear_for_refused_dispatch(env)
             return RequestState.json_response(
               500, "error" => "server_error",
                    "error_description" => "This confirmed call already reached the app once."
@@ -213,8 +214,7 @@ module AgentAdmit
                 return refuse(env, 403, "consent_not_granted",
                               "The data owner has not enabled external agent access.")
               end
-              env["agentadmit.consent"] = result.consent
-              env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
+              RequestState.renew_consent(env, result.consent)
             elsif !env.key?("agentadmit.consent")
               # An earlier pass inside the same CallerConsent was refused and
               # took the verdict with it; nothing says the grant still holds.

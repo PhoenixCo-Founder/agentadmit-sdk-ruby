@@ -48,9 +48,15 @@ module AgentAdmit
     #
     class TokenRecord
       def initialize(token)
-        @digest = Digest::SHA256.hexdigest(token)
-        @live   = true
+        @digest  = Digest::SHA256.hexdigest(token)
+        @live    = true
+        @verdict = true
       end
+
+      # For a consent record: whether the verdict it was written for still
+      # stands. Kept here and not on the env, because a layer in between may
+      # hand each attempt a copy of the env made before the refusal.
+      attr_accessor :verdict
 
       def finish
         @live = false
@@ -147,11 +153,25 @@ module AgentAdmit
     # Start of a pass of {Middleware} that carries an agent token. The agent
     # keys go. The consent verdict and caller class CallerConsent set stay
     # only when they were decided for this same token by a CallerConsent that
-    # this pass runs inside of.
+    # this pass runs inside of, and no pass was refused since.
     #
     def clear_for_agent_pass(env, token)
       AGENT_KEYS.each { |key| env.delete(key) }
-      clear_consent(env) unless carried_consent?(env, token)
+      clear_consent(env) unless carried_consent?(env, token) && env["agentadmit.consent_binding"].verdict
+    end
+
+    # A second dispatch of a confirmed call was refused: its results go, the
+    # record that says so stays for the next one.
+    def clear_for_refused_dispatch(env)
+      (AGENT_KEYS - %w[agentadmit.verified_call]).each { |key| env.delete(key) }
+      clear_consent(env)
+    end
+
+    # The verify call of a carried consent answered with a grant.
+    def renew_consent(env, consent)
+      env["agentadmit.consent"] = consent
+      env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
+      env["agentadmit.consent_binding"].verdict = true
     end
 
     # Whether the env holds an external-agent verdict decided for this token
@@ -163,12 +183,14 @@ module AgentAdmit
 
     ##
     # Remove the verdict and the caller class. The record of a CallerConsent
-    # that is still handling the call stays: when a layer inside it calls a
-    # {Middleware} again, that pass still has to ask for consent.
+    # that is still handling the call stays, marked as without a verdict:
+    # when a layer inside it calls a {Middleware} again, with this env or a
+    # copy of it, that pass still has to ask for consent.
     #
     def clear_consent(env)
       record = env["agentadmit.consent_binding"]
       live = record.instance_of?(TokenRecord) && record.live?
+      record.verdict = false if live
       CONSENT_KEYS.each { |key| env.delete(key) unless live && key == "agentadmit.consent_binding" }
     end
 
