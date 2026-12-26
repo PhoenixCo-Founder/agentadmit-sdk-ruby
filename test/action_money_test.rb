@@ -939,9 +939,14 @@ class ActionMoneyRequestStateTest < Minitest::Test
           runs = []
           answers = []
           plain_requests = []
-          innermost = AgentAdmit::Middleware.new(->(env) { runs << env.dup; [200, {}, ["ok"]] })
-          plain = AgentAdmit::Middleware.new(innermost)
-          [plain, innermost].each { |m| m.instance_variable_set(:@client, client_for(ok, plain_requests)) }
+          # Two plain middlewares, built anew for each attempt.
+          plain = lambda do |env|
+            [1, 2].reduce(->(e) { runs << e.dup; [200, {}, ["ok"]] }) do |app, _|
+              AgentAdmit::Middleware.new(app).tap do |m|
+                m.instance_variable_set(:@client, client_for(ok(active("consent" => { "granted" => true })), plain_requests))
+              end
+            end.call(env)
+          end
           left = nil
           retrying = lambda do |env|
             3.times { answers << plain.call(left = env.public_send(copy)) }
@@ -971,6 +976,20 @@ class ActionMoneyRequestStateTest < Minitest::Test
         end
       end
     end
+  end
+
+  def test_a_retry_between_two_plain_middlewares_does_not_run_a_confirmed_action_twice
+    runs = 0
+    requests = []
+    accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
+    second = AgentAdmit::Middleware.new(->(_env) { runs += 1; [200, {}, ["ok"]] })
+    first = AgentAdmit::Middleware.new(->(env) { second.call(env); second.call(env) })
+    outer = AgentAdmit::Middleware.new(first, scope_for: "write:payments")
+    [second, first].each { |m| m.instance_variable_set(:@client, client_for(ok, requests)) }
+    outer.instance_variable_set(:@client, client_for(accepted))
+    assert_equal 500, outer.call(env_for)[0]
+    assert_equal 1, runs
+    assert_empty requests
   end
 
   def test_a_verdict_does_not_outlive_the_caller_consent_that_decided_it
@@ -1039,17 +1058,17 @@ class ActionMoneyRequestStateTest < Minitest::Test
     assert_raises(RuntimeError) { raising.call(env) }
     refute env.key?("agentadmit.verified_call")
     state = AgentAdmit::RequestState
-    assert_equal :verify, state.take_verified_call(raising, kept, TOKEN)
+    assert_equal :verify, state.take_verified_call(kept, TOKEN)
 
     state.during_verified_call(env, TOKEN, confirmed: true) do
-      assert_equal :verify, state.take_verified_call(raising, env, "ag_at_other"), "another token"
+      assert_equal :verify, state.take_verified_call(env, "ag_at_other"), "another token"
       path << "/other"
-      assert_equal :verify, state.take_verified_call(raising, env, TOKEN), "the path was changed in place"
+      assert_equal :verify, state.take_verified_call(env, TOKEN), "the path was changed in place"
       path.replace("/api/payments")
       method.replace("DELETE")
-      assert_equal :verify, state.take_verified_call(raising, env, TOKEN), "the method was changed in place"
+      assert_equal :verify, state.take_verified_call(env, TOKEN), "the method was changed in place"
       method.replace("POST")
-      assert_equal :pass_on, state.take_verified_call(raising, env, TOKEN)
+      assert_equal :pass_on, state.take_verified_call(env, TOKEN)
     end
   end
 
@@ -1084,6 +1103,7 @@ class ActionMoneyRequestStateTest < Minitest::Test
     unknown = ok(active("consent" => nil))
     granted = ok(active("consent" => { "granted" => true, "source" => "newer" }))
     firsts = { "a 502" => [FakeResponse.new("503", {}, "{}"), {}],
+               "a rate limit" => [FakeResponse.new("429", { "Retry-After" => "0" }, "{}"), {}],
                "another token" => [granted, { "HTTP_AUTHORIZATION" => "Bearer ag_at_changed" }],
                "no token" => [nil, { "HTTP_AUTHORIZATION" => nil }] }
     cases = { denied => 403, unknown => 503, granted => 200 }.to_a.product(firsts.to_a, %i[itself dup])
@@ -1097,7 +1117,11 @@ class ActionMoneyRequestStateTest < Minitest::Test
       layer = lambda do |env|
         original = env["HTTP_AUTHORIZATION"]
         # Each attempt on the env itself, or on its own copy of it.
-        inner.call(env.public_send(copy).merge!(change))
+        begin
+          inner.call(env.public_send(copy).merge!(change))
+        rescue AgentAdmit::RateLimitError
+          runs.clear
+        end
         runs.clear
         env["HTTP_AUTHORIZATION"] = original
         response = inner.call(env.public_send(copy))
@@ -1109,6 +1133,7 @@ class ActionMoneyRequestStateTest < Minitest::Test
       env = env_for
       assert_equal status, outer.call(env)[0], "#{name}, then #{status}"
       assert_equal true, sent(requests)["consent_first"], name
+      refute sent(requests, 0).key?("consent_first"), name if name == "another token"
       assert_equal status == 200 ? 1 : 0, runs.length, name
       refute env.key?("agentadmit.consent_binding")
       next unless status == 200
@@ -1118,24 +1143,42 @@ class ActionMoneyRequestStateTest < Minitest::Test
     end
   end
 
-  def test_a_renewed_grant_holds_for_the_middlewares_further_in
-    innermost = AgentAdmit::Middleware.new(->(env) { [200, {}, [env["agentadmit.consent"]["source"]]] },
-                                           scope_for: "write:payments")
-    innermost.instance_variable_set(:@client, client_for(ok(active("consent" => nil))))
-    inner = AgentAdmit::Middleware.new(innermost, scope_for: "write:payments")
-    newer = ok(active("consent" => { "granted" => true, "source" => "newer" }))
-    inner.instance_variable_set(:@client, client_for([FakeResponse.new("503", {}, "{}"), newer]))
-    outer = AgentAdmit::CallerConsent.new(->(env) { inner.call(env.dup); inner.call(env.dup) })
+  # Two attempts at once: the one that waited in verify gets an answer
+  # without a verdict after the other one was denied.
+  def test_a_waiting_attempt_does_not_run_on_the_verdict_from_before
+    runs = 0
+    app = ->(_env) { runs += 1; [200, {}, ["ok"]] }
+    denied = AgentAdmit::Middleware.new(app, scope_for: "write:payments")
+    denied.instance_variable_set(:@client, client_for(ok(active("consent" => { "granted" => false }))))
+    waiting = AgentAdmit::Middleware.new(app, scope_for: "write:payments")
+    client = client_for(ok(active("consent" => nil)))
+    waiting.instance_variable_set(:@client, client)
+    statuses = {}
+    outer = AgentAdmit::CallerConsent.new(lambda do |env|
+      other = env.dup
+      verify = client.method(:verify)
+      client.define_singleton_method(:verify) do |*args, **options|
+        statuses[:denied] = denied.call(other)[0]
+        verify.call(*args, **options)
+      end
+      waiting.call(env.dup).tap { |response| statuses[:waiting] = response[0] }
+    end)
     outer.instance_variable_set(:@client, client_for(ok))
-    assert_equal [200, {}, ["newer"]], outer.call(env_for)
+    outer.call(env_for)
+    assert_equal({ denied: 403, waiting: 503 }, statuses)
+    assert_equal 0, runs
   end
 
-  def test_a_malformed_later_verdict_keeps_the_earlier_one_and_a_refusal_keeps_none
+  def test_an_answer_without_a_verdict_and_a_refusal_leave_no_verdict
     [nil, { "granted" => "false" }, []].each do |verdict|
       outer, inner, seen = consent_stack(ok, [], scope_for: "write:payments")
       inner.instance_variable_set(:@client, client_for(ok(active("consent" => verdict))))
-      assert_equal 200, outer.call(env_for)[0]
-      assert_equal({ "granted" => true }, seen.first["agentadmit.consent"])
+      env = env_for
+      response = outer.call(env)
+      assert_equal 503, response[0]
+      assert_equal "consent_unavailable", error_of(response)["error"]
+      assert_empty seen
+      assert_empty env.keys.grep(/\Aagentadmit\./)
     end
     [FakeResponse.new("401", {}, "{}"), FakeResponse.new("503", {}, "{}"),
      ok(active("error" => "consent_unavailable"))].each do |refusal|

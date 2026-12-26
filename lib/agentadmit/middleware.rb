@@ -63,13 +63,10 @@ module AgentAdmit
   # that spent a confirmation is refused with HTTP 500 and any other one is
   # verified again.
   #
-  # Behind CallerConsent (1.16.0): when the env carries a consent verdict
-  # decided for this token, the verify call asks for consent first, and an
-  # explicit verdict in its answer replaces the earlier one. A denial is
-  # answered with 403 consent_not_granted and the app does not run. A pass
-  # that was refused takes the verdict off the env; when a layer inside the
-  # CallerConsent calls this middleware again, that pass needs a new one
-  # (503 consent_unavailable without it).
+  # Behind CallerConsent (1.16.0), for the token it decided for: the verify
+  # call asks for consent first, and the app runs only on a grant in that
+  # answer, which is the verdict it then reads. A denial is 403
+  # consent_not_granted, an answer without a verdict 503 consent_unavailable.
   #
   # An introspection response with active: true AND an error string is a
   # DENIAL: the token is valid but the authorization service refused this
@@ -169,8 +166,9 @@ module AgentAdmit
         # Mounted without options, inside an AgentAdmit middleware that
         # verified this very call: nothing to add, nothing to clear.
         if plain?
-          case RequestState.take_verified_call(self, env, token)
-          when :pass_on then return @app.call(env)
+          case RequestState.take_verified_call(env, token)
+          when :pass_on
+            return RequestState.during_passed_call(env, token) { @app.call(env) }
           when :refuse
             RequestState.clear_for_refused_dispatch(env)
             return RequestState.json_response(
@@ -180,7 +178,7 @@ module AgentAdmit
           end
         end
 
-        RequestState.clear_for_agent_pass(env, token)
+        RequestState.clear_for_agent_pass(env)
         carried_consent = RequestState.carried_consent?(env, token)
 
         begin
@@ -209,17 +207,17 @@ module AgentAdmit
           result = @client.verify(token, **options)
 
           if carried_consent
-            if explicit_verdict?(result.consent)
-              unless result.consent["granted"]
-                return refuse(env, 403, "consent_not_granted",
-                              "The data owner has not enabled external agent access.")
-              end
-              RequestState.renew_consent(env, result.consent)
-            elsif !env.key?("agentadmit.consent")
-              # An earlier pass inside the same CallerConsent was refused and
-              # took the verdict with it; nothing says the grant still holds.
-              return refuse(env, 503, "consent_unavailable", "Consent check failed")
+            # A consent-first answer carries the verdict. The one from
+            # CallerConsent's own verify is not used in its place.
+            unless explicit_verdict?(result.consent)
+              return refuse(503, "consent_unavailable", "Consent check failed")
             end
+            unless result.consent["granted"]
+              return refuse(403, "consent_not_granted",
+                            "The data owner has not enabled external agent access.")
+            end
+            env["agentadmit.consent"] = result.consent
+            env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
           end
 
           env["agentadmit.auth_type"] = "agent"
@@ -239,23 +237,22 @@ module AgentAdmit
           env["agentadmit.scope_used"] = scope if String === scope && !scope.empty?
           env["agentadmit.action_money_sent"] = true if money
         rescue RequestBodyError => e
-          return refuse(env, e.status, e.code, e.message)
+          return refuse(e.status, e.code, e.message)
         rescue ActionMoneyOptionError => e
           # The app's own value or code, not the agent's token: a fixed
           # sentence for the agent, the app's error for the app.
           env["agentadmit.action_money_error"] = e.app_error if e.app_error
-          return refuse(env, 500, e.code, e.message)
+          return refuse(500, e.code, e.message)
         rescue ActionFieldsRejectedError => e
-          return refuse(env, 500, e.code, e.message)
+          return refuse(500, e.code, e.message)
         rescue ActiveDenialError => e
           # Token valid, call refused (active: true + error). Fail closed:
           # 403 with the denial's contract shape; the app never runs.
-          RequestState.clear_consent(env)
           return RequestState.json_response(403, e.denial_body)
         rescue InvalidTokenError => e
-          return refuse(env, 401, "invalid_token", e.message)
+          return refuse(401, "invalid_token", e.message)
         rescue IntrospectionError => e
-          return refuse(env, 502, "introspection_failed", e.message)
+          return refuse(502, "introspection_failed", e.message)
         end
       else
         RequestState.clear_for_tokenless_pass(env)
@@ -270,9 +267,7 @@ module AgentAdmit
 
     private
 
-    # The app does not run: no consent verdict of an earlier pass stays.
-    def refuse(env, status, error, description)
-      RequestState.clear_consent(env)
+    def refuse(status, error, description)
       RequestState.json_response(status, "error" => error, "error_description" => description)
     end
 
