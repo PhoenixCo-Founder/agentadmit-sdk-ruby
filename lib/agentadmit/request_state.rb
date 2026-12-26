@@ -31,8 +31,8 @@ module AgentAdmit
       agentadmit.verified_call
     ].freeze
 
-    # Written by CallerConsent. The binding is the SHA-256 of the agent token
-    # an external-agent verdict was decided for.
+    # Written by CallerConsent. The binding is the {TokenRecord} of the agent
+    # token an external-agent verdict was decided for.
     CONSENT_KEYS = %w[
       agentadmit.consent
       agentadmit.caller_class
@@ -40,56 +40,93 @@ module AgentAdmit
     ].freeze
 
     ##
-    # The record an accepted verification puts under
-    # `agentadmit.verified_call` while its middleware is calling the app: the
-    # token's digest and copies of the method and the path. It is good for
-    # that one downstream call. The middleware that wrote it ends it when the
-    # app returns or raises, so a copy of the env kept from the call holds a
-    # record that no longer counts.
+    # What a middleware leaves on the env while it is calling the app, for the
+    # middlewares further in: the digest of the agent token it decided for. It
+    # is good for that one downstream call. The middleware that wrote it ends
+    # it when the app returns or raises, so a copy of the env kept from the
+    # call holds a record that no longer counts.
     #
-    class VerifiedCall
-      def initialize(env, token)
-        @binding = RequestState.binding_for(token)
-        @method  = env["REQUEST_METHOD"].to_s.dup.freeze
-        @path    = env["PATH_INFO"].to_s.dup.freeze
-        @live    = true
+    class TokenRecord
+      def initialize(token)
+        @digest = Digest::SHA256.hexdigest(token)
+        @live   = true
       end
 
       def finish
         @live = false
       end
 
-      def covers?(env, token)
-        @live && @binding == RequestState.binding_for(token) &&
-          @method == env["REQUEST_METHOD"].to_s && @path == env["PATH_INFO"].to_s
+      def for?(token)
+        @live && @digest == Digest::SHA256.hexdigest(token)
+      end
+    end
+
+    ##
+    # The record of an accepted verification (`agentadmit.verified_call`):
+    # also copies of the method and the path, and whether the call spent a
+    # confirmation. Each {Middleware} instance further in takes it once.
+    #
+    class VerifiedCall < TokenRecord
+      def initialize(env, token, confirmed:)
+        super(token)
+        @method    = env["REQUEST_METHOD"].to_s.dup.freeze
+        @path      = env["PATH_INFO"].to_s.dup.freeze
+        @confirmed = confirmed
+        # Ids, not the middlewares: an env that is printed must not lead to
+        # a client's configuration.
+        @taken_by  = []
+        @lock      = Mutex.new
+      end
+
+      ##
+      # @return [Symbol] :pass_on the first time +middleware+ sees this call;
+      #   after that :refuse when the call spent a confirmation (one
+      #   confirmation, one run of the app) and :verify when it did not;
+      #   :verify for any other call
+      #
+      def take(middleware, env, token)
+        return :verify unless for?(token) && @method == env["REQUEST_METHOD"].to_s &&
+                              @path == env["PATH_INFO"].to_s
+
+        id = middleware.object_id
+        first = @lock.synchronize { !@taken_by.include?(id) && @taken_by.push(id) }
+        return :pass_on if first
+
+        @confirmed ? :refuse : :verify
       end
     end
 
     module_function
 
-    # @return [String] what CallerConsent stores beside an external-agent verdict
-    def binding_for(token)
-      Digest::SHA256.hexdigest(token.to_s)
-    end
-
     ##
     # Run the downstream app for a call that was just verified. A {Middleware}
     # further in that was mounted without options (the one the Railtie adds)
-    # passes the call on unverified only while this block runs, and only for
-    # the same token, method and path.
+    # passes the call on unverified only while this block runs, once, and
+    # only for the same token, method and path.
     #
-    def during_verified_call(env, token)
-      record = VerifiedCall.new(env, token)
-      env["agentadmit.verified_call"] = record
-      yield
-    ensure
-      record&.finish
-      env.delete("agentadmit.verified_call") if env["agentadmit.verified_call"].equal?(record)
+    def during_verified_call(env, token, confirmed:, &app)
+      during(env, "agentadmit.verified_call", VerifiedCall.new(env, token, confirmed: confirmed), &app)
     end
 
-    def verified_call?(env, token)
+    # Run the downstream app while the consent verdict on the env holds for
+    # this token.
+    def during_consent(env, token, &app)
+      during(env, "agentadmit.consent_binding", TokenRecord.new(token), &app)
+    end
+
+    def during(env, key, record)
+      env[key] = record
+      yield
+    ensure
+      record.finish
+      env.delete(key) if env[key].equal?(record)
+    end
+
+    # What a {Middleware} mounted without options does with this call: see
+    # {VerifiedCall#take}.
+    def take_verified_call(middleware, env, token)
       record = env["agentadmit.verified_call"]
-      record.instance_of?(VerifiedCall) && record.covers?(env, token)
+      record.instance_of?(VerifiedCall) ? record.take(middleware, env, token) : :verify
     end
 
     # A Rack response with a JSON body. Rack 3 wants lowercase header names.
@@ -105,18 +142,19 @@ module AgentAdmit
     ##
     # Start of a pass of {Middleware} that carries an agent token. The agent
     # keys go. The consent verdict and caller class CallerConsent set stay
-    # only when they were decided for this same token.
+    # only when they were decided for this same token by a CallerConsent that
+    # this pass runs inside of.
     #
     def clear_for_agent_pass(env, token)
       AGENT_KEYS.each { |key| env.delete(key) }
       clear_consent(env) unless carried_consent?(env, token)
     end
 
-    # Whether the env holds an external-agent verdict CallerConsent decided
-    # for this token.
+    # Whether the env holds an external-agent verdict decided for this token
+    # by a CallerConsent that is still handling the call.
     def carried_consent?(env, token)
-      bound = env["agentadmit.consent_binding"]
-      bound.is_a?(String) && bound == binding_for(token)
+      record = env["agentadmit.consent_binding"]
+      record.instance_of?(TokenRecord) && record.for?(token)
     end
 
     def clear_consent(env)

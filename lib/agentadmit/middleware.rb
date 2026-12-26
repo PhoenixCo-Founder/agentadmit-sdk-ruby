@@ -58,7 +58,10 @@ module AgentAdmit
   # one mounted without scope_for, action_summary, action_money or
   # report_outcome passes on, without a second verify and without touching
   # the env, a call that an AgentAdmit middleware outside it has verified
-  # and is still handling, for the same token, method and path.
+  # and is still handling, for the same token, method and path. It does so
+  # once per call: when a layer in between calls it again (a retry), a call
+  # that spent a confirmation is refused with HTTP 500 and any other one is
+  # verified again.
   #
   # Behind CallerConsent (1.16.0): when the env carries a consent verdict
   # decided for this token, the verify call asks for consent first, and an
@@ -162,7 +165,16 @@ module AgentAdmit
         token = auth.sub(/\Abearer /i, "")
         # Mounted without options, inside an AgentAdmit middleware that
         # verified this very call: nothing to add, nothing to clear.
-        return @app.call(env) if plain? && RequestState.verified_call?(env, token)
+        if plain?
+          case RequestState.take_verified_call(self, env, token)
+          when :pass_on then return @app.call(env)
+          when :refuse
+            return RequestState.json_response(
+              500, "error" => "server_error",
+                   "error_description" => "This confirmed call already reached the app once."
+            )
+          end
+        end
 
         RequestState.clear_for_agent_pass(env, token)
         carried_consent = RequestState.carried_consent?(env, token)
@@ -214,7 +226,7 @@ module AgentAdmit
           if result.action_confirmation
             env["agentadmit.action_confirmation"] = result.action_confirmation
           end
-          env["agentadmit.scope_used"] = scope if scope.is_a?(String) && !scope.empty?
+          env["agentadmit.scope_used"] = scope if String === scope && !scope.empty?
           env["agentadmit.action_money_sent"] = true if money
         rescue RequestBodyError => e
           return refuse(env, e.status, e.code, e.message)
@@ -240,7 +252,8 @@ module AgentAdmit
         return @app.call(env)
       end
 
-      response = RequestState.during_verified_call(env, token) { @app.call(env) }
+      confirmed = !result.action_confirmation.nil?
+      response = RequestState.during_verified_call(env, token, confirmed: confirmed) { @app.call(env) }
       report_outcome_after_response(result, response) if @report_outcome
       response
     end
@@ -262,18 +275,23 @@ module AgentAdmit
     # time. scope_for may be a Proc (env -> scope String or nil) or a
     # static String; nil (the default) omits scope_used from the verify body.
     #
+    # A String is copied here, so the scope sent on the verify call and the
+    # one the controller compares are one value whatever the app does to its
+    # own object meanwhile.
+    #
     def resolve_scope(env)
-      return @scope_for.call(env) if @scope_for.respond_to?(:call)
-
-      @scope_for
+      scope = @scope_for.respond_to?(:call) ? @scope_for.call(env) : @scope_for
+      String === scope ? String.new(scope).freeze : scope
     end
 
+    # Options are compared with nil by identity: an object of the app's own
+    # may answer nil? itself, or (BasicObject) not have it.
     def plain?
-      @scope_for.nil? && @action_summary.nil? && @action_money.nil? && !@report_outcome
+      nil.equal?(@scope_for) && !body_route? && !@report_outcome
     end
 
     def body_route?
-      !@action_summary.nil? || !@action_money.nil?
+      !nil.equal?(@action_summary) || !nil.equal?(@action_money)
     end
 
     ##
@@ -303,7 +321,7 @@ module AgentAdmit
     # @raise [ActionMoneyOptionError]
     #
     def resolve_action_money(env, body)
-      return nil if @action_money.nil?
+      return nil if nil.equal?(@action_money)
 
       offer_body(env, body)
       begin
@@ -333,7 +351,7 @@ module AgentAdmit
     def read_action_body(env)
       return nil unless body_route?
 
-      money_route = !@action_money.nil?
+      money_route = !nil.equal?(@action_money)
       declared = declared_length(env, money_route)
       raise RequestBodyError.too_large(@max_body_bytes) if declared && declared > @max_body_bytes
 

@@ -21,11 +21,12 @@ module AgentAdmit
   # resolve_data_owner_id run. A request that carries an ag_at_ token is
   # always verified as an external agent, whatever a classify_caller
   # override returns; a request without one that an override classifies as
-  # an external agent is refused with HTTP 500. Beside an external-agent
-  # verdict the middleware stores `agentadmit.consent_binding` (the SHA-256
-  # of the token the verdict was decided for), and it publishes
-  # `agentadmit.audit_row_id` and `agentadmit.consumed_receipt` of its own
-  # verify call.
+  # an external agent is refused with HTTP 500. While the app runs, an
+  # external-agent verdict has a record beside it
+  # (`agentadmit.consent_binding`) of the token it was decided for. The
+  # middleware publishes `agentadmit.audit_row_id` and
+  # `agentadmit.consumed_receipt` of its own verify call, and
+  # `agentadmit.scope_used` when it has a required_scope.
   #
   # With AgentAdmit::Middleware behind it on a confirm-each-time route: give
   # required_scope to only one of the two. This middleware sends no action
@@ -98,7 +99,7 @@ module AgentAdmit
       @client = IntrospectionClient.new
       @resolve_data_owner_id = resolve_data_owner_id
       @classify_non_agent = classify_non_agent
-      @required_scope = required_scope
+      @required_scope = String === required_scope ? String.new(required_scope).freeze : required_scope
       @scope_group = scope_group
       @gate_human = gate_human
     end
@@ -217,12 +218,15 @@ module AgentAdmit
       env["agentadmit.audit_row_id"] = result.audit_row_id
       env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
       env["agentadmit.consent"] = consent
-      env["agentadmit.consent_binding"] = RequestState.binding_for(token)
+      env["agentadmit.scope_used"] = @required_scope if String === @required_scope && !@required_scope.empty?
       if result.action_confirmation
         env["agentadmit.action_confirmation"] = result.action_confirmation
       end
 
-      RequestState.during_verified_call(env, token) { @app.call(env) }
+      RequestState.during_consent(env, token) do
+        confirmed = !result.action_confirmation.nil?
+        RequestState.during_verified_call(env, token, confirmed: confirmed) { @app.call(env) }
+      end
     end
 
     ##
