@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "digest"
+require "json"
 
 module AgentAdmit
   ##
@@ -38,6 +39,32 @@ module AgentAdmit
       agentadmit.consent_binding
     ].freeze
 
+    ##
+    # The record an accepted verification puts under
+    # `agentadmit.verified_call` while its middleware is calling the app: the
+    # token's digest and copies of the method and the path. It is good for
+    # that one downstream call. The middleware that wrote it ends it when the
+    # app returns or raises, so a copy of the env kept from the call holds a
+    # record that no longer counts.
+    #
+    class VerifiedCall
+      def initialize(env, token)
+        @binding = RequestState.binding_for(token)
+        @method  = env["REQUEST_METHOD"].to_s.dup.freeze
+        @path    = env["PATH_INFO"].to_s.dup.freeze
+        @live    = true
+      end
+
+      def finish
+        @live = false
+      end
+
+      def covers?(env, token)
+        @live && @binding == RequestState.binding_for(token) &&
+          @method == env["REQUEST_METHOD"].to_s && @path == env["PATH_INFO"].to_s
+      end
+    end
+
     module_function
 
     # @return [String] what CallerConsent stores beside an external-agent verdict
@@ -46,19 +73,28 @@ module AgentAdmit
     end
 
     ##
-    # What an accepted verification of an agent call writes under
-    # `agentadmit.verified_call`: the token's digest, the method and the
-    # path. A later {Middleware} that was mounted without options (the one
-    # the Railtie adds) passes a call on unverified only when this record is
-    # of the same token, method and path.
+    # Run the downstream app for a call that was just verified. A {Middleware}
+    # further in that was mounted without options (the one the Railtie adds)
+    # passes the call on unverified only while this block runs, and only for
+    # the same token, method and path.
     #
-    def verified_call_for(env, token)
-      [binding_for(token), env["REQUEST_METHOD"], env["PATH_INFO"]].freeze
+    def during_verified_call(env, token)
+      record = VerifiedCall.new(env, token)
+      env["agentadmit.verified_call"] = record
+      yield
+    ensure
+      record&.finish
+      env.delete("agentadmit.verified_call") if env["agentadmit.verified_call"].equal?(record)
     end
 
     def verified_call?(env, token)
       record = env["agentadmit.verified_call"]
-      record.is_a?(Array) && record == verified_call_for(env, token)
+      record.instance_of?(VerifiedCall) && record.covers?(env, token)
+    end
+
+    # A Rack response with a JSON body. Rack 3 wants lowercase header names.
+    def json_response(status, body)
+      [status, { "content-type" => "application/json" }, [JSON.generate(body)]]
     end
 
     # Remove everything an earlier pass of either middleware left.
@@ -73,9 +109,17 @@ module AgentAdmit
     #
     def clear_for_agent_pass(env, token)
       AGENT_KEYS.each { |key| env.delete(key) }
-      bound = env["agentadmit.consent_binding"]
-      return if bound.is_a?(String) && bound == binding_for(token)
+      clear_consent(env) unless carried_consent?(env, token)
+    end
 
+    # Whether the env holds an external-agent verdict CallerConsent decided
+    # for this token.
+    def carried_consent?(env, token)
+      bound = env["agentadmit.consent_binding"]
+      bound.is_a?(String) && bound == binding_for(token)
+    end
+
+    def clear_consent(env)
       CONSENT_KEYS.each { |key| env.delete(key) }
     end
 

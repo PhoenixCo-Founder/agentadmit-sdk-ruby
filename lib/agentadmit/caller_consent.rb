@@ -33,7 +33,8 @@ module AgentAdmit
   # verify would not cover them, and the agent's single-use attestation would
   # be spent here before the inner middleware's verify. Mount it without
   # required_scope (consent only) and let the inner middleware declare the
-  # scope.
+  # scope. The inner middleware's verify carries a consent verdict too: a
+  # denial there refuses the call, whatever this middleware was told before.
   #
   #  - external_agent: an ag_at_ access token -> hosted introspection, which
   #    returns the external-agent consent verdict inline plus the granted
@@ -182,14 +183,13 @@ module AgentAdmit
       rescue InsufficientScopeError
         # Hosted consent-first ordering guarantees this refusal is reachable
         # only after consent was granted.
-        return [403, { "Content-Type" => "application/json" },
-                [{ error: "insufficient_scope",
-                   message: "Call refused by the authorization service." }.to_json]]
+        return RequestState.json_response(
+          403, error: "insufficient_scope", message: "Call refused by the authorization service."
+        )
       rescue ActiveDenialError => e
         # Token valid, call refused (bound_exceeded or an unknown error
         # string on an active response). Fail closed: 403, app never runs.
-        return [403, { "Content-Type" => "application/json" },
-                [e.denial_body.to_json]]
+        return RequestState.json_response(403, e.denial_body)
       rescue InvalidTokenError => e
         return json_error(401, "invalid_token", e.message)
       rescue IntrospectionError => e
@@ -200,11 +200,12 @@ module AgentAdmit
       return consent unless status == :granted
 
       if @required_scope && !(result.scopes || []).include?(@required_scope)
-        return [403, { "Content-Type" => "application/json" },
-                [{ error: "insufficient_scope",
-                   required_scope: @required_scope,
-                   granted_scopes: result.scopes || [],
-                   message: "This action requires '#{@required_scope}' scope." }.to_json]]
+        return RequestState.json_response(
+          403, error: "insufficient_scope",
+               required_scope: @required_scope,
+               granted_scopes: result.scopes || [],
+               message: "This action requires '#{@required_scope}' scope."
+        )
       end
 
       env["agentadmit.auth_type"] = "agent"
@@ -217,12 +218,11 @@ module AgentAdmit
       env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
       env["agentadmit.consent"] = consent
       env["agentadmit.consent_binding"] = RequestState.binding_for(token)
-      env["agentadmit.verified_call"] = RequestState.verified_call_for(env, token)
       if result.action_confirmation
         env["agentadmit.action_confirmation"] = result.action_confirmation
       end
 
-      @app.call(env)
+      RequestState.during_verified_call(env, token) { @app.call(env) }
     end
 
     ##
@@ -296,8 +296,7 @@ module AgentAdmit
     end
 
     def json_error(status, error, description)
-      [status, { "Content-Type" => "application/json" },
-       [{ error: error, error_description: description }.to_json]]
+      RequestState.json_response(status, error: error, error_description: description)
     end
   end
 end

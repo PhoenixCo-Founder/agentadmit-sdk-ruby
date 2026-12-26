@@ -524,7 +524,7 @@ module AgentAdmit
 
         # 2xx -- parse and strictly validate the response body.
         data = begin
-          JSON.parse(response.body)
+          JSON.parse(response.body.to_s)
         rescue JSON::ParserError
           raise IntrospectionError, "Introspection response is not valid JSON"
         end
@@ -674,7 +674,7 @@ module AgentAdmit
       end
 
       begin
-        JSON.parse(response.body)
+        JSON.parse(response.body.to_s)
       rescue JSON::ParserError
         raise IntrospectionError, "Outcome report response is not valid JSON"
       end
@@ -723,7 +723,7 @@ module AgentAdmit
 
       # 2xx -- parse strictly; a garbage body must not read as an empty verdict.
       begin
-        JSON.parse(response.body)
+        JSON.parse(response.body.to_s)
       rescue JSON::ParserError
         raise IntrospectionError, "Consent check response is not valid JSON"
       end

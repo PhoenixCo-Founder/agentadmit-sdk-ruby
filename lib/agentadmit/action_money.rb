@@ -59,11 +59,13 @@ module AgentAdmit
     # @raise [ActionMoneyOptionError]
     #
     def self.from(value)
-      return nil if value.nil?
-      return value if value.instance_of?(ActionMoney)
+      # Identity and class checks from the outside: a value of the app's own
+      # may answer nil? or is_a? itself, or (BasicObject) not have them.
+      return nil if nil.equal?(value)
 
       begin
-        raise ActionMoneyOptionError.new(:unusable_value) unless value.is_a?(Hash)
+        return value if ActionMoney === value && value.instance_of?(ActionMoney)
+        raise ActionMoneyOptionError.new(:unusable_value) unless Hash === value
 
         fields = {}
         value.each_pair do |key, member|
@@ -115,7 +117,7 @@ module AgentAdmit
     # @return [String, nil]
     #
     def self.wire_text(value)
-      return nil unless value.is_a?(String)
+      return nil unless String === value
 
       text = String.new(value)
       case text.encoding
@@ -131,7 +133,7 @@ module AgentAdmit
     end
 
     def self.text_for(value, required:)
-      if value.nil?
+      if nil.equal?(value)
         raise ActionMoneyOptionError.new(:unusable_value), cause: nil if required
 
         return nil

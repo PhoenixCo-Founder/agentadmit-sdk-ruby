@@ -13,6 +13,13 @@ module AgentAdmit
   #     before_action -> { require_presence! }, only: [:destroy]
   #   end
   #
+  # On an action whose scope is confirm each time (1.16.0), have the action
+  # check that the middleware declared the scope, or also that it sent the
+  # action money. Both apply to agent calls only:
+  #
+  #   before_action -> { require_scope!("delete:records", declared: true) }
+  #   before_action -> { require_scope!("write:payments", money: true) }
+  #
   module ScopeEnforcement
     extend ActiveSupport::Concern
 
@@ -21,12 +28,23 @@ module AgentAdmit
     ##
     # Enforce scope — agent MUST have this scope or gets 403.
     #
-    def require_scope!(scope)
+    # @param scope [String]
+    # @param declared [Boolean] 1.16.0: also refuse, with HTTP 500, an agent
+    #   call the middleware verified without declaring this scope. The hosted
+    #   service asks for a confirmation only for a declared scope, so a route
+    #   the middleware's scope_for does not recognize (an optional format
+    #   suffix, a trailing slash) would otherwise reach the action on the
+    #   standing grant alone.
+    # @param money [Boolean] 1.16.0: declared, and the call must also have
+    #   carried action money.
+    #
+    def require_scope!(scope, declared: false, money: false)
       unless request.env["agentadmit.auth_type"] == "agent"
         render json: { error: "invalid_token", error_description: "AgentAdmit token required" }, status: :unauthorized
         return
       end
 
+      return if agentadmit_undeclared_refused?(scope, declared: declared, money: money)
       return if agentadmit_money_scope_refused?(scope)
 
       scopes = request.env["agentadmit.scopes"] || []
@@ -42,9 +60,11 @@ module AgentAdmit
 
     ##
     # Enforce scope only for agent tokens. Regular users pass through.
+    # `declared:` and `money:` as on {#require_scope!}.
     #
-    def require_scope_if_agent!(scope)
+    def require_scope_if_agent!(scope, declared: false, money: false)
       return unless request.env["agentadmit.auth_type"] == "agent"
+      return if agentadmit_undeclared_refused?(scope, declared: declared, money: money)
       return if agentadmit_money_scope_refused?(scope)
 
       scopes = request.env["agentadmit.scopes"] || []
@@ -76,6 +96,28 @@ module AgentAdmit
       render json: {
         error: "server_error",
         error_description: "Action money was reported under another scope than this action enforces."
+      }, status: :internal_server_error
+      true
+    end
+
+    ##
+    # SDK 1.16.0. The check behind `declared:` and `money:`: the middleware
+    # declared this very scope on the verify call, and, with `money:`, sent
+    # action money with it.
+    #
+    # @return [Boolean] true when the refusal was rendered
+    #
+    def agentadmit_undeclared_refused?(scope, declared:, money:)
+      return false unless declared || money
+
+      sent = request.env["agentadmit.scope_used"] == scope
+      sent &&= request.env["agentadmit.action_money_sent"] == true if money
+      return false if sent
+
+      what = money ? "scope and action money" : "scope"
+      render json: {
+        error: "server_error",
+        error_description: "This action needs its #{what} reported on the verify call, and this request reached it without."
       }, status: :internal_server_error
       true
     end

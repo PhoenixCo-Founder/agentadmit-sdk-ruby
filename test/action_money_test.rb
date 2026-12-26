@@ -120,6 +120,32 @@ class ActionMoneyValueTest < Minitest::Test
                    "action_payee" => "Alex Rivera" }, from_strings.to_verify_fields)
   end
 
+  # Values that answer nil? or is_a? for themselves, or have neither method.
+  def test_objects_that_answer_for_themselves_are_refused
+    bare = BasicObject.new
+    posing = Object.new
+    posing.define_singleton_method(:nil?) { true }
+    pairs = money
+    hashlike = Object.new
+    hashlike.define_singleton_method(:is_a?) { |_klass| true }
+    hashlike.define_singleton_method(:each_pair) { |&block| pairs.each_pair(&block) }
+    values = [bare, posing, hashlike, money.merge("payee" => posing), money.merge("payee" => bare),
+              money.merge("amount" => bare)]
+    values.each_with_index do |value, index|
+      requests = []
+      assert_raises(AgentAdmit::ActionMoneyOptionError, "value #{index}") do
+        client_for(ok, requests).verify(TOKEN, scope_used: "write:payments", action_money: value)
+      end
+      assert_empty requests
+      middleware, seen = build(ok, requests, scope_for: "write:payments", action_money: ->(_env) { value })
+      assert_equal 500, middleware.call(env_for(body: "{}"))[0]
+      assert_empty seen
+    end
+    assert_raises(AgentAdmit::ActionMoneyOptionError) do
+      AgentAdmit::ActionMoney.new(amount: "50.00", currency: "USD", payee: bare)
+    end
+  end
+
   def test_payee_is_optional_and_left_out
     value = AgentAdmit::ActionMoney.from("amount" => "5000", "currency" => "JPY", "payee" => nil)
     assert_nil value.payee
@@ -534,6 +560,25 @@ class ActionMoneyMiddlewareTest < Minitest::Test
     assert_equal 200, response[0]
   end
 
+  def test_every_refusal_has_a_lowercase_header_and_a_json_body
+    refusals = [FakeResponse.new("401", {}, "{}"), FakeResponse.new("503", {}, "{}"),
+                FakeResponse.new("204", {}, nil), ok(active("error" => "insufficient_scope")),
+                ok(active("error" => "bound_exceeded")), ok(active("scopes" => []))]
+    refusals.each_with_index do |refusal, index|
+      stacks = [AgentAdmit::CallerConsent.new(->(_env) { flunk }, required_scope: "write:payments")]
+      stacks << AgentAdmit::Middleware.new(->(_env) { flunk }, scope_for: "write:payments") if index < 5
+      stacks.each do |stack|
+        stack.instance_variable_set(:@client, client_for(refusal))
+        status, headers, _body = response = stack.call(env_for)
+        assert_equal index == 2 ? 502 : status, status
+        assert_operator status, :>=, 401
+        assert_equal({ "content-type" => "application/json" }, headers)
+        refute_predicate headers, :frozen?
+        assert_kind_of String, error_of(response)["error"]
+      end
+    end
+  end
+
   def test_the_limit_must_be_a_positive_integer
     [0, -1, 1.5, "10", nil].each do |value|
       assert_raises(ArgumentError) do
@@ -853,6 +898,112 @@ class ActionMoneyRequestStateTest < Minitest::Test
     end
   end
 
+  def test_a_verified_call_ends_when_its_middleware_returns
+    plain_requests = []
+    kept = []
+    app = ->(env) { kept << env.dup; [200, {}, ["ok"]] }
+    plain = AgentAdmit::Middleware.new(app)
+    plain.instance_variable_set(:@client, client_for(ok, plain_requests))
+    configured = AgentAdmit::Middleware.new(plain, scope_for: "write:payments")
+    consent = AgentAdmit::CallerConsent.new(plain)
+    [configured, consent].each_with_index do |outer, index|
+      requests = []
+      outer.instance_variable_set(:@client, client_for(ok, requests))
+      env = env_for(body: "{}")
+      2.times { assert_equal 200, outer.call(env)[0] }
+      assert_equal 2, requests.length, "each call of the outer middleware verifies"
+      assert_equal index * 2, plain_requests.length, "nested: passed on"
+      refute env.key?("agentadmit.verified_call")
+
+      # The same env, and a copy kept from inside the call, reach the plain one later.
+      assert_equal 200, plain.call(env)[0]
+      assert kept[-2].key?("agentadmit.verified_call")
+      assert_equal 200, plain.call(kept[-2])[0]
+      assert_equal index * 2 + 2, plain_requests.length
+    end
+  end
+
+  def test_a_plain_middleware_called_twice_on_one_env_verifies_twice
+    requests = []
+    middleware, _seen = build(ok, requests)
+    env = env_for(body: "{}")
+    2.times { middleware.call(env) }
+    assert_equal 2, requests.length
+  end
+
+  def test_a_verified_call_ends_when_the_app_raises_and_keeps_its_own_strings
+    kept = nil
+    path = +"/api/payments"
+    method = +"POST"
+    raising = AgentAdmit::Middleware.new(->(env) { kept = env.dup; raise "app" }, scope_for: "a:b")
+    raising.instance_variable_set(:@client, client_for(ok))
+    env = env_for(extra: { "PATH_INFO" => path, "REQUEST_METHOD" => method })
+    assert_raises(RuntimeError) { raising.call(env) }
+    refute env.key?("agentadmit.verified_call")
+    refute AgentAdmit::RequestState.verified_call?(kept, TOKEN)
+
+    AgentAdmit::RequestState.during_verified_call(env, TOKEN) do
+      assert AgentAdmit::RequestState.verified_call?(env, TOKEN)
+      refute AgentAdmit::RequestState.verified_call?(env, "ag_at_other"), "another token"
+      path << "/other"
+      refute AgentAdmit::RequestState.verified_call?(env, TOKEN), "the path was changed in place"
+      path.replace("/api/payments")
+      method.replace("DELETE")
+      refute AgentAdmit::RequestState.verified_call?(env, TOKEN), "the method was changed in place"
+    end
+  end
+
+  def test_a_later_consent_denial_refuses_the_call
+    [{ "granted" => false }, { "granted" => true, "source" => "newer" }].each do |verdict|
+      outer_requests = []
+      inner_requests = []
+      seen = []
+      inner = AgentAdmit::Middleware.new(->(env) { seen << env.dup; [200, {}, ["ok"]] },
+                                         scope_for: "write:payments", action_money: ->(_env) { money })
+      inner.instance_variable_set(:@client, client_for(ok(active("consent" => verdict)), inner_requests))
+      outer = AgentAdmit::CallerConsent.new(inner)
+      outer.instance_variable_set(:@client, client_for(ok, outer_requests))
+      env = env_for(body: "{}")
+      response = outer.call(env)
+      assert_equal true, sent(inner_requests)["consent_first"]
+      if verdict["granted"]
+        assert_equal 200, response[0]
+        assert_equal verdict, seen.first["agentadmit.consent"]
+      else
+        assert_equal 403, response[0]
+        assert_equal "consent_not_granted", error_of(response)["error"]
+        assert_empty seen
+        assert_empty env.keys.grep(/\Aagentadmit\./)
+      end
+    end
+  end
+
+  def test_a_malformed_later_verdict_keeps_the_earlier_one_and_a_refusal_keeps_none
+    [nil, { "granted" => "false" }, []].each do |verdict|
+      outer, inner, seen = consent_stack(ok, [], scope_for: "write:payments")
+      inner.instance_variable_set(:@client, client_for(ok(active("consent" => verdict))))
+      assert_equal 200, outer.call(env_for)[0]
+      assert_equal({ "granted" => true }, seen.first["agentadmit.consent"])
+    end
+    [FakeResponse.new("401", {}, "{}"), FakeResponse.new("503", {}, "{}"),
+     ok(active("error" => "consent_unavailable"))].each do |refusal|
+      outer, inner, seen = consent_stack(ok, [], scope_for: "write:payments")
+      inner.instance_variable_set(:@client, client_for(refusal))
+      env = env_for
+      assert_operator outer.call(env)[0], :>=, 401
+      assert_empty seen
+      assert_empty env.keys.grep(/\Aagentadmit\./)
+    end
+  end
+
+  def test_a_middleware_without_a_carried_verdict_does_not_decide_consent
+    requests = []
+    middleware, seen = build(ok(active("consent" => { "granted" => false })), requests, scope_for: "write:payments")
+    assert_equal 200, middleware.call(env_for)[0]
+    refute sent(requests).key?("consent_first")
+    refute seen.first[:env].key?("agentadmit.consent")
+  end
+
   def test_the_configured_middleware_decides_when_it_runs_second
     requests = []
     outer, _inner, seen = two_middlewares(requests, configured_outside: false)
@@ -989,6 +1140,8 @@ module ActionMoneyFakeConcern
 end
 
 class ActionMoneyScopeEnforcementTest < Minitest::Test
+  include ActionMoneyHelpers
+
   Request = Struct.new(:env)
 
   def controller_for(env)
@@ -1035,6 +1188,48 @@ class ActionMoneyScopeEnforcementTest < Minitest::Test
       controller.send(gate, "write:payments")
       assert_equal :internal_server_error, controller.rendered.first[:status], "no declared scope"
     end
+  end
+
+  # A Rails route that also takes "/api/payments.json": the middleware's map
+  # knows the literal path only, and the action's own line is what refuses.
+  def test_an_action_refuses_a_call_whose_scope_or_money_was_not_declared
+    scopes = { "/api/payments" => "write:payments" }
+    options = { scope_for: ->(env) { scopes[env["PATH_INFO"]] },
+                action_money: ->(env) { scopes[env["PATH_INFO"]] ? money : nil } }
+    { "/api/payments" => 0, "/api/payments.json" => 1, "/api/payments/" => 1 }.each do |path, refusals|
+      %i[require_scope! require_scope_if_agent!].each do |gate|
+        [{ declared: true }, { money: true }].each do |keywords|
+          middleware, seen = build(ok, [], **options)
+          assert_equal 200, middleware.call(env_for(body: "{}", extra: { "PATH_INFO" => path }))[0]
+          controller = controller_for(seen.first[:env])
+          controller.send(gate, "write:payments", **keywords)
+          assert_equal refusals, controller.rendered.length, "#{path} #{gate} #{keywords}"
+          next if refusals.zero?
+
+          assert_equal :internal_server_error, controller.rendered.first[:status]
+          assert_equal "server_error", controller.rendered.first[:json][:error]
+        end
+      end
+    end
+  end
+
+  def test_money_and_declared_are_told_apart_and_people_pass
+    env = agent_env("agentadmit.scope_used" => "write:payments")
+    controller = controller_for(env)
+    controller.send(:require_scope!, "write:payments", declared: true)
+    assert_empty controller.rendered
+    controller.send(:require_scope!, "write:payments", money: true)
+    assert_equal :internal_server_error, controller.rendered.first[:status]
+
+    person = controller_for("agentadmit.auth_type" => "user")
+    person.send(:require_scope_if_agent!, "write:payments", money: true, declared: true)
+    assert_empty person.rendered
+    person.send(:require_scope!, "write:payments", money: true)
+    assert_equal :unauthorized, person.rendered.first[:status]
+
+    other = controller_for(agent_env("agentadmit.scope_used" => "delete:records"))
+    other.send(:require_scope!, "write:payments", declared: true)
+    assert_equal :internal_server_error, other.rendered.first[:status]
   end
 
   def test_the_declared_scope_or_a_call_without_money_passes_as_before

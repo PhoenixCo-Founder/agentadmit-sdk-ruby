@@ -202,12 +202,12 @@ When a confirm-each-time call moves money, give the middleware the amount, its c
 # and deleting records. Only the first one moves money.
 module ConfirmHooks
   SCOPES = {
-    "/api/payments"      => "write:payments",
-    "/api/records/purge" => "delete:records"
+    ["POST", "/api/payments"]      => "write:payments",
+    ["POST", "/api/records/purge"] => "delete:records"
   }.freeze
 
   def self.scope(env)
-    SCOPES[env["PATH_INFO"]]
+    SCOPES[[env["REQUEST_METHOD"], env["PATH_INFO"]]]
   end
 
   def self.summary(env)
@@ -236,7 +236,19 @@ config.middleware.use AgentAdmit::Middleware,
                       scope_for:      ->(env) { ConfirmHooks.scope(env) },
                       action_summary: ->(env) { ConfirmHooks.summary(env) },
                       action_money:   ->(env) { ConfirmHooks.money(env) }
+
+# app/controllers/payments_controller.rb
+class PaymentsController < ApplicationController
+  before_action -> { require_scope!("write:payments", money: true) }, only: [:create]
+end
+
+# app/controllers/records_controller.rb
+class RecordsController < ApplicationController
+  before_action -> { require_scope!("delete:records", declared: true) }, only: [:purge]
+end
 ```
+
+Keep the `declared: true` and `money: true` lines in the controllers. The middleware runs before routing and sees only the path as it was sent, and a Rails route usually accepts more than one form of it: `/api/payments.json` and `/api/payments/` reach the same action as `/api/payments`. A form that `scope_for` does not recognize is verified without a scope, so no confirmation is asked for. With `declared: true` the action refuses an agent call whose scope the middleware did not declare, and with `money: true` also one that carried no action money (HTTP 500 `server_error`; the action does not run). Both work the same on `require_scope_if_agent!`, where a signed-in person's own request passes as before. Use `declared: true` alone on an action where the money option may return `nil`. Without either keyword the two methods check the granted scopes as before.
 
 The lambdas name `ConfirmHooks` inside their bodies, so the constant is looked up on each call and Rails code reloading in development gives them the current module. A lambda that captured the module in a variable at boot would keep calling the old one.
 
@@ -249,12 +261,12 @@ The lambdas name `ConfirmHooks` inside their bodies, so the constant is looked u
 - The SDK reads the body once. It then sets `env["rack.input"]` to a read-only stream over the bytes it digested, afresh before your summary, before your money option and before your app, so each of them reads the whole body from its start, and the original stream does not have to be rewindable.
 - Rack leaves the raw bytes of a URL-encoded or multipart form in `rack.input`, so a form is digested like any other body. When an earlier middleware has read the body from a stream that cannot be rewound, no raw bytes are left. A request that declared a `Content-Length` is then refused as a body that cannot be read whole (above). One that declared none is refused with HTTP 500 on a middleware with a money option, and your option is not called, when the env shows that a body was there: a form Rack parsed, or a copy of the body under `RAW_POST_DATA` that is not the bytes the SDK read. With only a summary it is verified as before 1.16.0, with the summary and without a digest. A body that was consumed earlier and left no length, parsed form or cached copy cannot be told from an empty one, so mount `AgentAdmit::Middleware` ahead of anything that reads the body.
 - The body is read, within the limit, before `scope_for` runs as well, and `scope_for` gets the same fresh stream as the other two callables.
-- In Rails the Railtie already mounts one `AgentAdmit::Middleware` without options, and the `config.middleware.use` line above adds yours beside it. A middleware without `scope_for`, `action_summary`, `action_money` or `report_outcome` passes a call on without a second verify, and leaves the env as it is, when another AgentAdmit middleware has already verified that call on this request (same token, method and path). When the one without options runs first, it verifies without a scope and yours then verifies with everything; the values on the env are those of yours.
-- With `AgentAdmit::CallerConsent` in front of this middleware, give `required_scope` to only one of the two. `CallerConsent` sends no summary, digest or money, so a confirmation asked for by its own scoped verify would not cover them, and the agent's single-use attestation would be spent there before this middleware's verify. Mount `CallerConsent` without `required_scope` (it then decides consent only) and declare the scope here.
+- In Rails the Railtie already mounts one `AgentAdmit::Middleware` without options, and the `config.middleware.use` line above adds yours beside it. A middleware without `scope_for`, `action_summary`, `action_money` or `report_outcome` passes a call on without a second verify, and leaves the env as it is, when an AgentAdmit middleware outside it has verified that call and is still handling it (same token, method and path). Once that middleware has returned, the next call is verified again, also on the same env. When the one without options runs first, it verifies without a scope and yours then verifies with everything; the values on the env are those of yours.
+- With `AgentAdmit::CallerConsent` in front of this middleware, give `required_scope` to only one of the two. `CallerConsent` sends no summary, digest or money, so a confirmation asked for by its own scoped verify would not cover them, and the agent's single-use attestation would be spent there before this middleware's verify. Mount `CallerConsent` without `required_scope` (it then decides consent only) and declare the scope here. This middleware then asks for consent first on its own verify call. When the answer carries a denial, for example because the user switched agent access off in between, the call is refused with HTTP 403 `consent_not_granted` and your app does not run; a new grant in the answer replaces the earlier one on the env.
 - Direct callers pass `action_money:` to `IntrospectionClient#verify` (an `ActionMoney` or the same Hash); the same checks run before any request. If your app subclasses `IntrospectionClient` and overrides `verify`, add the `action_money:` keyword: the middleware passes it only on a call that carries money, and an override without it raises `ArgumentError` on such a call.
 - On the retry, give the same three values: a retry whose values differ is refused with `attestation_status: "action_mismatch"`.
 - The `confirmation` and `declined` blocks carry `amount`, `currency` and `payee` as Strings when the action has them, and are unchanged when it has none.
-- Since 1.16.0 each AgentAdmit middleware removes the `agentadmit.*` keys an earlier AgentAdmit middleware left on the env before it verifies and before your callables run, so `agentadmit.audit_row_id`, `agentadmit.action_confirmation` and the other agent keys are those of the middleware that verified last, also after a refusal. A middleware that finds no agent token removes what an agent call left. `agentadmit.consent` and `agentadmit.caller_class`, which `AgentAdmit::CallerConsent` sets, stay through a later `AgentAdmit::Middleware` only when it sees the same agent token the verdict was decided for. `CallerConsent` verifies every request that carries an agent token as an external agent, whatever a `classify_caller` override returns, and answers HTTP 500 when an override calls a request without one an external agent. It takes no `action_money` option, as it takes no summary: put `AgentAdmit::Middleware` behind it on a route that reports money (previous point).
+- Since 1.16.0 each AgentAdmit middleware removes the `agentadmit.*` keys an earlier AgentAdmit middleware left on the env before it verifies and before your callables run, so `agentadmit.audit_row_id`, `agentadmit.action_confirmation` and the other agent keys are those of the middleware that verified last, also after a refusal. A middleware that finds no agent token removes what an agent call left. `agentadmit.consent` and `agentadmit.caller_class`, which `AgentAdmit::CallerConsent` sets, stay through a later `AgentAdmit::Middleware` only when it sees the same agent token the verdict was decided for and accepts the call. `CallerConsent` verifies every request that carries an agent token as an external agent, whatever a `classify_caller` override returns, and answers HTTP 500 when an override calls a request without one an external agent. It takes no `action_money` option, as it takes no summary: put `AgentAdmit::Middleware` behind it on a route that reports money (previous point).
 - **The amount is the one you report.** AgentAdmit does not see the request itself, and the fields decide nothing: whether a call needs a confirmation is still the mark on the scope, and AgentAdmit sets no limit on the amount. Build the values from the same payload you are about to charge.
 
 ### Confirm each time: when the user has no passkey yet
