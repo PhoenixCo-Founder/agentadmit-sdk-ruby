@@ -390,13 +390,11 @@ class ActionMoneyClientTest < Minitest::Test
     end
   end
 
-  def test_summary_cap_walks_only_the_start_of_a_large_text
+  def test_summary_cap_of_a_large_text
     huge = "\u{1F600}" * (2 * 1024 * 1024)
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    capped = AgentAdmit::IntrospectionClient.cap_summary(huge)
-    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    assert_equal 100, capped.length
-    assert_operator elapsed, :<, 1.0
+    assert_equal "\u{1F600}" * 100, AgentAdmit::IntrospectionClient.cap_summary(huge)
+    # Text that is not valid UTF-8 past the cut is still no summary.
+    assert_nil AgentAdmit::IntrospectionClient.cap_summary("a" * 1000 + "\xFF")
   end
 
   def test_summary_on_the_wire_uses_the_cap
@@ -1069,6 +1067,43 @@ class ActionMoneyRequestStateTest < Minitest::Test
         assert_equal "consent_not_granted", error_of(response)["error"]
         assert_empty seen
         assert_empty env.keys.grep(/\Aagentadmit\./)
+      end
+    end
+  end
+
+  # A layer inside CallerConsent that calls the middleware again.
+  def test_a_retry_after_a_refusal_still_asks_for_consent
+    denied = ok(active("consent" => { "granted" => false }))
+    unknown = ok(active("consent" => nil))
+    granted = ok(active("consent" => { "granted" => true, "source" => "newer" }))
+    firsts = { "a 502" => [FakeResponse.new("503", {}, "{}"), {}],
+               "another token" => [granted, { "HTTP_AUTHORIZATION" => "Bearer ag_at_changed" }],
+               "no token" => [nil, { "HTTP_AUTHORIZATION" => nil }] }
+    { denied => 403, unknown => 503, granted => 200 }.each do |second, status|
+      firsts.each do |name, (first, change)|
+        requests = []
+        runs = []
+        inner = AgentAdmit::Middleware.new(->(env) { runs << env.dup; [200, {}, ["ok"]] },
+                                           scope_for: "write:payments")
+        inner.instance_variable_set(:@client, client_for([first, second].compact, requests))
+        layer = lambda do |env|
+          original = env["HTTP_AUTHORIZATION"]
+          inner.call(env.merge!(change))
+          runs.clear
+          env["HTTP_AUTHORIZATION"] = original
+          inner.call(env)
+        end
+        outer = AgentAdmit::CallerConsent.new(layer)
+        outer.instance_variable_set(:@client, client_for(ok))
+        env = env_for
+        assert_equal status, outer.call(env)[0], "#{name}, then #{status}"
+        assert_equal true, sent(requests)["consent_first"], name
+        assert_equal status == 200 ? 1 : 0, runs.length, name
+        refute env.key?("agentadmit.consent_binding")
+        next unless status == 200
+
+        assert_equal "newer", runs.first["agentadmit.consent"]["source"]
+        assert_equal "external_agent", runs.first["agentadmit.caller_class"]
       end
     end
   end

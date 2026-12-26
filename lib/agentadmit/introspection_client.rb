@@ -197,7 +197,8 @@ module AgentAdmit
       # The app-supplied summary as it goes on the wire, or nil: trimmed and
       # cut to SUMMARY_MAX UTF-16 code units (the unit of the hosted limit),
       # between characters, with the cut end trimmed again so that capping a
-      # capped summary changes nothing. Only the start of the text is walked.
+      # capped summary changes nothing. The count of UTF-16 units stops at the
+      # cut; the check for valid UTF-8 and the trim read the whole text.
       # A String that is not valid UTF-8 text gives nil (no summary).
       #
       # @param value [Object]

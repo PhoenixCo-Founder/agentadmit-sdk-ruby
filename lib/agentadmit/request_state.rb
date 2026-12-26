@@ -56,6 +56,10 @@ module AgentAdmit
         @live = false
       end
 
+      def live?
+        @live
+      end
+
       def for?(token)
         @live && @digest == Digest::SHA256.hexdigest(token)
       end
@@ -157,8 +161,15 @@ module AgentAdmit
       record.instance_of?(TokenRecord) && record.for?(token)
     end
 
+    ##
+    # Remove the verdict and the caller class. The record of a CallerConsent
+    # that is still handling the call stays: when a layer inside it calls a
+    # {Middleware} again, that pass still has to ask for consent.
+    #
     def clear_consent(env)
-      CONSENT_KEYS.each { |key| env.delete(key) }
+      record = env["agentadmit.consent_binding"]
+      live = record.instance_of?(TokenRecord) && record.live?
+      CONSENT_KEYS.each { |key| env.delete(key) unless live && key == "agentadmit.consent_binding" }
     end
 
     ##
@@ -167,7 +178,10 @@ module AgentAdmit
     # made for a human session or in-app AI on this env is left in place.
     #
     def clear_for_tokenless_pass(env)
-      clear_all(env) if agent_state?(env)
+      return unless agent_state?(env)
+
+      AGENT_KEYS.each { |key| env.delete(key) }
+      clear_consent(env)
     end
 
     def agent_state?(env)

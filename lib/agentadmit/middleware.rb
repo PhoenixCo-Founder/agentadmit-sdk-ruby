@@ -66,7 +66,10 @@ module AgentAdmit
   # Behind CallerConsent (1.16.0): when the env carries a consent verdict
   # decided for this token, the verify call asks for consent first, and an
   # explicit verdict in its answer replaces the earlier one. A denial is
-  # answered with 403 consent_not_granted and the app does not run.
+  # answered with 403 consent_not_granted and the app does not run. A pass
+  # that was refused takes the verdict off the env; when a layer inside the
+  # CallerConsent calls this middleware again, that pass needs a new one
+  # (503 consent_unavailable without it).
   #
   # An introspection response with active: true AND an error string is a
   # DENIAL: the token is valid but the authorization service refused this
@@ -204,12 +207,19 @@ module AgentAdmit
           options[:consent_first] = true if carried_consent
           result = @client.verify(token, **options)
 
-          if carried_consent && explicit_verdict?(result.consent)
-            unless result.consent["granted"]
-              return refuse(env, 403, "consent_not_granted",
-                            "The data owner has not enabled external agent access.")
+          if carried_consent
+            if explicit_verdict?(result.consent)
+              unless result.consent["granted"]
+                return refuse(env, 403, "consent_not_granted",
+                              "The data owner has not enabled external agent access.")
+              end
+              env["agentadmit.consent"] = result.consent
+              env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
+            elsif !env.key?("agentadmit.consent")
+              # An earlier pass inside the same CallerConsent was refused and
+              # took the verdict with it; nothing says the grant still holds.
+              return refuse(env, 503, "consent_unavailable", "Consent check failed")
             end
-            env["agentadmit.consent"] = result.consent
           end
 
           env["agentadmit.auth_type"] = "agent"
