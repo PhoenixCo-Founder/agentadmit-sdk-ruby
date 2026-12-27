@@ -678,11 +678,18 @@ module AgentAdmit
               data["error_description"] || data["error"] || "Outcome report returned #{response.code}"
       end
 
-      begin
+      receipt = begin
         JSON.parse(response.body.to_s)
       rescue JSON::ParserError
-        raise IntrospectionError, "Outcome report response is not valid JSON"
+        nil
       end
+      row = receipt["outcome_row_id"] if receipt.is_a?(Hash)
+      # The hosted service names the row it stored and repeats the outcome.
+      unless row.is_a?(String) && !row.empty? && receipt["outcome"] == outcome
+        raise IntrospectionError,
+              "Outcome report returned #{response.code} with an unreadable receipt; it may have been stored"
+      end
+      receipt
     end
 
     CALLER_CLASSES = %w[human_session in_app_ai external_agent].freeze

@@ -45,7 +45,7 @@ class ConsentGateOutcomeTest < Minitest::Test
         reply(@group_status, @group)
       when %r{/audit/(.+)/outcome\z}
         @outcomes << "#{Regexp.last_match(1)} #{body['outcome']} #{body['status_class']}"
-        reply(@outcome_status, {})
+        reply(@outcome_status, { "outcome_row_id" => "o1", "outcome" => body["outcome"] })
       else
         @verifies << body
         answer = { "active" => true, "user_id" => @user, "connection_id" => "c1",
