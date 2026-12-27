@@ -2,6 +2,7 @@
 
 require "digest"
 require "json"
+require "stringio"
 
 module AgentAdmit
   ##
@@ -96,23 +97,10 @@ module AgentAdmit
         return :verify unless for?(token) && @method == env["REQUEST_METHOD"].to_s &&
                               @path == env["PATH_INFO"].to_s
 
-        first = @lock.synchronize do
-          !@taken && (@running_on = env.object_id) && (@taken = true)
-        end
+        first = @lock.synchronize { !@taken && (@taken = true) }
         return :pass_on if first
 
         @confirmed ? :refuse : :verify
-      end
-
-      # The dispatch that took this record returned or raised.
-      def dispatch_ended
-        @running_on = nil
-      end
-
-      # Whether the dispatch that took this record is still running on this
-      # very env (not on a copy of it).
-      def running_on?(env)
-        @running_on == env.object_id
       end
 
       def next_call(env, token)
@@ -120,7 +108,50 @@ module AgentAdmit
       end
     end
 
+    # The envs an agent call is being handled on, each with its fiber.
+    ENVS_IN_USE = {}.compare_by_identity
+    ENVS_LOCK = Mutex.new
+    private_constant :ENVS_IN_USE, :ENVS_LOCK
+
     module_function
+
+    ##
+    # Every pass of either middleware runs inside this block, on the env it
+    # yields. An env belongs to the fiber whose agent call is being handled
+    # on it: a middleware further in, on the same fiber, works on the same
+    # env. A pass that arrives from another fiber or thread meanwhile (a
+    # layer that starts a second attempt before the first returned) works on
+    # a copy, so whatever it clears or publishes, the app of the call that is
+    # still running keeps reading its own results.
+    #
+    # @param agent [Boolean] whether this pass carries an agent token; one
+    #   without never makes the env its own
+    #
+    def on_own_env(env, agent:, &pass)
+      fiber = Fiber.current
+      owner = ENVS_LOCK.synchronize do
+        ENVS_IN_USE[env].tap { |current| ENVS_IN_USE[env] = fiber if current.nil? && agent }
+      end
+      return on_own_env(copy_for_another_fiber(env), agent: agent, &pass) if owner && !owner.equal?(fiber)
+      return yield(env) if owner || !agent
+
+      begin
+        yield env
+      ensure
+        ENVS_LOCK.synchronize { ENVS_IN_USE.delete(env) }
+      end
+    end
+
+    # The copy gets a reader of its own over a body held in memory: the app
+    # of the running call may be in the middle of the other one.
+    def copy_for_another_fiber(env)
+      copy = env.dup
+      input = env["rack.input"]
+      if input.instance_of?(StringIO)
+        copy["rack.input"] = StringIO.new(input.string, "r").tap { |own| own.pos = input.pos }
+      end
+      copy
+    end
 
     ##
     # Run the downstream app for a call that was just verified. A {Middleware}
@@ -147,14 +178,12 @@ module AgentAdmit
     # confirmation is then refused before the app, any other verified again.
     #
     def during_passed_call(env, token)
-      taken = current_call(env)
-      child = taken.next_call(env, token)
+      child = current_call(env).next_call(env, token)
       earlier = Thread.current[HAND_OFF]
       Thread.current[HAND_OFF] = [env["agentadmit.verified_call"], child]
       yield
     ensure
       Thread.current[HAND_OFF] = earlier
-      taken&.dispatch_ended
     end
 
     # The record the next {Middleware} on this fiber takes: the hand-off of
@@ -202,12 +231,8 @@ module AgentAdmit
     end
 
     # A second dispatch of a confirmed call was refused: its results go, the
-    # record that says so stays for the next one. When the first dispatch is
-    # still running on this same env, the results are what it reads: they stay.
+    # record that says so stays for the next one.
     def clear_for_refused_dispatch(env)
-      record = current_call(env)
-      return if record.instance_of?(VerifiedCall) && record.running_on?(env)
-
       (AGENT_KEYS - %w[agentadmit.verified_call]).each { |key| env.delete(key) }
       clear_consent(env)
     end

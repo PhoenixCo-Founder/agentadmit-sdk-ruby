@@ -123,9 +123,16 @@ module AgentAdmit
       # is bound to are this one value.
       auth = env["HTTP_AUTHORIZATION"]
       auth = "" unless auth.is_a?(String)
+      agent = BEARER_AGENT_RE.match?(auth)
+      RequestState.on_own_env(env, agent: agent) { |own| handle(own, auth, agent) }
+    end
+
+    private
+
+    def handle(env, auth, agent)
       RequestState.clear_all(env)
 
-      if BEARER_AGENT_RE.match?(auth)
+      if agent
         env["agentadmit.caller_class"] = EXTERNAL_AGENT
         return call_external_agent(env, auth.sub(/\Abearer /i, ""))
       end
@@ -153,8 +160,6 @@ module AgentAdmit
         end
       end
     end
-
-    private
 
     ##
     # External-agent path: hosted introspection carries the verdict and the

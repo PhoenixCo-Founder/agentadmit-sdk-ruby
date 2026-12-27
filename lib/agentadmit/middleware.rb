@@ -159,8 +159,14 @@ module AgentAdmit
     def call(env)
       auth = env["HTTP_AUTHORIZATION"]
       auth = "" unless auth.is_a?(String)
+      agent = BEARER_AGENT_RE.match?(auth)
+      RequestState.on_own_env(env, agent: agent) { |own| handle(own, auth, agent) }
+    end
 
-      if BEARER_AGENT_RE.match?(auth)
+    private
+
+    def handle(env, auth, agent)
+      if agent
         # Strip the scheme prefix (case-insensitively) to get the bare token.
         token = auth.sub(/\Abearer /i, "")
         # Mounted without options, inside an AgentAdmit middleware that
@@ -264,8 +270,6 @@ module AgentAdmit
       report_outcome_after_response(result, response) if @report_outcome
       response
     end
-
-    private
 
     def refuse(status, error, description)
       RequestState.json_response(status, "error" => error, "error_description" => description)

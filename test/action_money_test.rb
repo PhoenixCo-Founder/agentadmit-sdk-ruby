@@ -1045,10 +1045,6 @@ class ActionMoneyRequestStateTest < Minitest::Test
     confirmation = { "action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true } }
     [[confirmation, true], [{}, false]].each do |extra, confirmed|
       [AgentAdmit::Middleware, AgentAdmit::CallerConsent].product([1, 2], %i[itself dup]).each do |kind, plains, copy|
-        # An attempt that verifies again clears the env it runs on, so the
-        # unconfirmed case is run on copies only.
-        next if !confirmed && copy == :itself
-
         name = [kind, plains, copy, confirmed].inspect
         entered = Queue.new
         release = Queue.new
@@ -1075,7 +1071,6 @@ class ActionMoneyRequestStateTest < Minitest::Test
           # Copied now, while the first attempt is in the app.
           attempt = env.public_send(copy)
           second = plain.call(attempt)
-          refute attempt.key?("agentadmit.auth_type"), name if confirmed && copy == :dup
           release << true
           first.value
         ensure
@@ -1101,6 +1096,129 @@ class ActionMoneyRequestStateTest < Minitest::Test
         assert_nil Thread.current[AgentAdmit::RequestState::HAND_OFF]
       end
     end
+  end
+
+  # Every way two attempts can meet on one env: with or without an outer
+  # middleware, a plain or a configured one attempted twice, the env copied
+  # once between two plain ones. The first app reads its own results and its
+  # own body before and after the second attempt.
+  def test_an_overlapping_attempt_leaves_the_running_app_its_results_and_body
+    payload = '{"invoice":"inv_1"}'
+    second_answer = active("audit_row_id" => "row_2", "scopes" => ["read:other"])
+    refused = active("error" => "bound_exceeded")
+    [second_answer, refused].each do |answer|
+      %i[configured consent between_plains no_token].each do |shape|
+        entered = Queue.new
+        release = Queue.new
+        runs = Queue.new
+        read = nil
+        app = lambda do |env|
+          first = runs.empty?
+          runs << 1
+          next [200, {}, ["second"]] unless first
+
+          keys = env.select { |key, _| key.start_with?("agentadmit.") }
+          head = env["rack.input"].read(5)
+          entered << true
+          release.pop
+          read = [keys == env.select { |key, _| key.start_with?("agentadmit.") }, keys["agentadmit.audit_row_id"],
+                  head + env["rack.input"].read]
+          [200, {}, ["first"]]
+        end
+        options = { scope_for: "write:payments", action_money: ->(_env) { money } }
+        target, stack =
+          case shape
+          when :between_plains
+            inner = AgentAdmit::Middleware.new(app)
+            inner.instance_variable_set(:@client, client_for(ok(answer)))
+            [inner, ->(layer) { AgentAdmit::Middleware.new(AgentAdmit::Middleware.new(layer), **options) }]
+          when :consent
+            [AgentAdmit::CallerConsent.new(app), ->(layer) { layer }]
+          else
+            [AgentAdmit::Middleware.new(app, **options), ->(layer) { layer }]
+          end
+        accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
+        unless shape == :between_plains
+          target.instance_variable_set(:@client, client_for([accepted, ok(answer)]))
+        end
+        overlapping = lambda do |env|
+          env = env.dup
+          second = Thread.new do
+            Timeout.timeout(5) { entered.pop }
+            env["HTTP_AUTHORIZATION"] = nil if shape == :no_token
+            2.times { target.call(env) }
+          ensure
+            release << true
+          end
+          target.call(env).tap { second.value }
+        end
+        outer = stack.call(overlapping)
+        outer.instance_variable_set(:@client, client_for(accepted)) if shape == :between_plains
+        name = [shape, answer["error"]].inspect
+        assert_equal ["first"], outer.call(env_for(body: payload))[2], name
+        assert_equal [true, "row_1", payload], read, name
+      end
+    end
+  end
+
+  def test_an_env_stays_in_use_after_a_middleware_further_in_returned
+    inner = AgentAdmit::Middleware.new(->(_env) { [200, {}, ["ok"]] }, scope_for: "write:payments")
+    inner.instance_variable_set(:@client, client_for([ok, ok(active("audit_row_id" => "row_2"))]))
+    outer = AgentAdmit::CallerConsent.new(lambda { |env|
+      inner.call(env)
+      before = env.dup
+      answer = Thread.new { inner.call(env) }.value
+      assert_equal before, env
+      answer
+    })
+    outer.instance_variable_set(:@client, client_for(ok))
+    assert_equal 200, outer.call(env_for)[0]
+  end
+
+  def test_a_copy_for_another_fiber_reads_from_the_same_place_on_its_own
+    env = env_for(body: "abcdef")
+    env["rack.input"].read(2)
+    copy = AgentAdmit::RequestState.copy_for_another_fiber(env)
+    assert_equal "cdef", copy["rack.input"].read
+    assert_equal "cdef", env["rack.input"].read
+  end
+
+  # The app of a passed-on call sends a request of its own through the stack
+  # before it goes on.
+  def test_a_request_made_inside_a_passed_on_call_does_not_use_up_its_hand_off
+    accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
+    runs = 0
+    stack = lambda do |app|
+      AgentAdmit::Middleware.new(AgentAdmit::Middleware.new(app), scope_for: "write:payments").tap do |m|
+        m.instance_variable_set(:@client, client_for(accepted))
+      end
+    end
+    last = AgentAdmit::Middleware.new(->(_env) { runs += 1; [200, {}, ["ok"]] })
+    outer = stack.call(lambda { |env|
+      assert_equal 200, stack.call(->(_env) { [200, {}, []] }).call(env_for)[0]
+      last.call(env)
+    })
+    assert_equal 200, outer.call(env_for)[0]
+    assert_equal 1, runs
+  end
+
+  # A person's request is handled on the env it came with, on any fiber.
+  def test_a_request_without_an_agent_token_keeps_its_env
+    env = env_for(token: nil)
+    seen = nil
+    inner = AgentAdmit::Middleware.new(->(e) { seen = e; [200, {}, []] })
+    outer = AgentAdmit::CallerConsent.new(->(e) { Thread.new { inner.call(e) }.value })
+    outer.call(env)
+    assert_same env, seen
+    outer = AgentAdmit::CallerConsent.new(inner)
+    outer.instance_variable_set(:@client, client_for(ok))
+    env = env_for
+    2.times do
+      outer.call(env)
+      assert_same env, seen, "one fiber, one env"
+    end
+    Thread.new { outer.call(env) }.join
+    assert_same env, seen, "the env is free again after the call"
   end
 
   # The app moves to another fiber between two middlewares without options.
@@ -1350,12 +1468,14 @@ class ActionMoneyRequestStateTest < Minitest::Test
       assert_empty seen
       assert_empty env.keys.grep(/\Aagentadmit\./)
     end
-    [FakeResponse.new("401", {}, "{}"), FakeResponse.new("503", {}, "{}"),
-     ok(active("error" => "consent_unavailable"))].each do |refusal|
+    [[FakeResponse.new("401", {}, "{}"), 401, "invalid_token"],
+     [FakeResponse.new("503", {}, "{}"), 502, "introspection_failed"],
+     [ok(active("error" => "consent_unavailable")), 403, "consent_unavailable"]].each do |refusal, status, error|
       outer, inner, seen = consent_stack(ok, [], scope_for: "write:payments")
       inner.instance_variable_set(:@client, client_for(refusal))
       env = env_for
-      assert_operator outer.call(env)[0], :>=, 401
+      response = outer.call(env)
+      assert_equal [status, error], [response[0], error_of(response)["error"]]
       assert_empty seen
       assert_empty env.keys.grep(/\Aagentadmit\./)
     end
