@@ -260,7 +260,44 @@ class ConsentGateOutcomeTest < Minitest::Test
     end
   end
 
+  def test_each_attempt_of_a_retry_reports_its_own_answer
+    said = [503, 200]
+    app = scope(->(_) { [said.shift, {}, []] }, report_outcome: true)
+    retrying = ->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }
+    assert_equal 200, consent(retrying, report_outcome: true).call(env)[0]
+    assert_equal ["row-1 unknown 5xx", "row-2 executed 2xx"], @hosted.outcomes
+  end
+
+  def test_an_attempt_that_raised_is_not_reported_by_the_answer_of_the_next
+    said = [-> { raise "x" }, -> { [200, {}, []] }]
+    app = scope(->(_) { said.shift.call }, report_outcome: true)
+    retrying = lambda do |e|
+      app.call(e)
+    rescue RuntimeError
+      app.call(e)
+    end
+    assert_equal 200, consent(retrying, report_outcome: true).call(env)[0]
+    assert_equal ["row-2 executed 2xx"], @hosted.outcomes
+  end
+
   # --- the scope group ------------------------------------------------------
+
+  def test_a_confirmed_call_the_group_refuses_never_reaches_the_app
+    @hosted.confirmation = { "action_session_id" => "a", "consumed" => true }
+    @hosted.group = DENIED
+    gate = consent(scope(->(_) { flunk }), scope_group: "money", report_outcome: true)
+    assert_equal 403, gate.call(env)[0]
+    assert_equal [1, 1, []], [@hosted.verifies.length, @hosted.checks.length, @hosted.outcomes]
+  end
+
+  # The recipe for a confirm-each-time route: the group is asked for before
+  # the scope is declared.
+  def test_a_group_refusal_comes_before_the_inner_middlewares_scope
+    @hosted.group = DENIED
+    app = scope(->(_) { flunk }, action_summary: "Pay Alex")
+    assert_equal 403, consent(app, required_scope: nil, scope_group: "money").call(env)[0]
+    assert_equal [nil], @hosted.verifies.map { |v| v["scope_used"] }
+  end
 
   def test_a_named_group_is_asked_for_after_an_inline_grant
     [

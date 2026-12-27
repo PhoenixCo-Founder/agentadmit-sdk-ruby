@@ -289,7 +289,8 @@ module AgentAdmit
       response
     end
 
-    # Pass on a call CallerConsent verified, and report it if nobody else does.
+    # Pass on a call CallerConsent verified. Its row is this middleware's to
+    # report from here on, also when the app raises and nothing is reported.
     def go_by(consented, env, token)
       report = @report_outcome && consented.claim_report
       response = RequestState.during_passed_call(env, token) { @app.call(env) }

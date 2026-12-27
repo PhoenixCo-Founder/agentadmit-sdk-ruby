@@ -41,6 +41,12 @@ module AgentAdmit
   # scope. The inner middleware's verify carries a consent verdict too: a
   # denial there refuses the call, whatever this middleware was told before.
   #
+  # The same holds with a scope_group: give the group to this middleware and a
+  # confirm-each-time scope to the inner one. The group is asked for after the
+  # verify call, whose answer names the owner, so with both here a
+  # confirmation can be asked for, or spent, on a call the group then refuses
+  # (the refused call never reaches the app).
+  #
   #  - external_agent: an ag_at_ access token -> hosted introspection, which
   #    returns the external-agent consent verdict inline plus the granted
   #    scopes. Consent is evaluated BEFORE scope (a denied class must not
@@ -102,7 +108,9 @@ module AgentAdmit
     # @param report_outcome [Boolean] 1.16.0: report the outcome of a
     #   permitted external-agent call by the status of the app's response, as
     #   {Middleware}'s option of the same name does. Off by default. A refused
-    #   call, a person's call and in-app AI report nothing.
+    #   call, a person's call and in-app AI report nothing. When a
+    #   {Middleware} behind it goes by the same verify call and has the option
+    #   too, that one reports, by the response it got.
     #
     def initialize(app, resolve_data_owner_id: nil, classify_non_agent: nil,
                    required_scope: nil, scope_group: nil, gate_human: false,
@@ -254,14 +262,18 @@ module AgentAdmit
 
       consented = RequestState::ConsentedVerify.new(env, scope: @required_scope,
                                                          audit_row_id: result.audit_row_id)
-      report = @report_outcome && consented.claim_report
       response = RequestState.during_consent(env, token) do
         confirmed = !result.action_confirmation.nil?
         RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
           @app.call(env)
         end
       end
-      RequestState.report_response(@client, result.audit_row_id, response) if report
+      # Asked for after the app returned: a middleware further in that reports
+      # this row saw the answer of this very call, which a layer in between
+      # may have replaced (a retry has a row of its own).
+      if @report_outcome && consented.claim_report
+        RequestState.report_response(@client, result.audit_row_id, response)
+      end
       response
     end
 

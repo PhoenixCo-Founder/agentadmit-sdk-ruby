@@ -73,8 +73,8 @@ module AgentAdmit
     ##
     # What {CallerConsent}'s own verify call asked and got (1.16.0), shared by
     # every record of that call: a {Middleware} further in that would ask
-    # nothing new goes by it, and the audit row has one reporter, the first
-    # middleware that asks to report it.
+    # nothing new goes by it, and the audit row has one reporter, the
+    # innermost middleware that asks to report it.
     #
     class ConsentedVerify
       attr_reader :audit_row_id
