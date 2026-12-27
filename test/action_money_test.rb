@@ -738,10 +738,13 @@ class ActionMoneyMiddlewareTest < Minitest::Test
   end
 
   def test_a_body_object_without_read_is_unreadable_and_no_body_is_none
-    [[{ action_money: money_option }, 500], [{ action_summary: "Pay" }, 400]].each do |option, refused|
+    asked = 0
+    [[{ action_money: ->(_) { asked += 1; { amount: "50.00", currency: "USD" } } }, 500],
+     [{ action_summary: ->(_) { asked += 1; "Pay" } }, 400]].each do |option, refused|
       requests = []
       middleware, seen = build(ok, requests, scope_for: "write:payments", **option)
       assert_equal refused, middleware.call(env_for(input: Object.new, length: nil))[0]
+      assert_equal 0, asked
       assert_empty requests
       assert_empty seen
     end

@@ -314,7 +314,9 @@ class ConsentGateOutcomeTest < Minitest::Test
       end
       stack = scope(app, report_outcome: inner)
       assert_equal [200, 503], hedged(stack, outer: outer, entered: entered, release: release)
-      assert_equal ["row-1 unknown 5xx"], @hosted.outcomes.grep(/row-1/), [outer, inner].inspect
+      assert_equal 2, @hosted.verifies.length
+      own = inner ? ["row-2 executed 2xx"] : []
+      assert_equal ["row-1 unknown 5xx", *own], @hosted.outcomes.sort, [outer, inner].inspect
     end
   end
 
@@ -322,8 +324,9 @@ class ConsentGateOutcomeTest < Minitest::Test
   def test_an_attempt_held_right_after_it_took_the_call_is_its_only_reporter
     state = AgentAdmit::RequestState
     take = state.method(:take_verified_call)
-    [->(app) { scope(app, report_outcome: true) }, ->(app) { scope(app) },
-     ->(app) { wire(AgentAdmit::Middleware.new(app)) }].each do |inner|
+    second = ["row-2 executed 2xx"]
+    [[->(app) { scope(app, report_outcome: true) }, second], [->(app) { scope(app) }, []],
+     [->(app) { wire(AgentAdmit::Middleware.new(app)) }, []]].each do |inner, own|
       @hosted.outcomes.clear
       @hosted.verifies.clear
       entered = Queue.new
@@ -344,7 +347,8 @@ class ConsentGateOutcomeTest < Minitest::Test
       ensure
         state.define_singleton_method(:take_verified_call, take)
       end
-      assert_equal ["row-1 unknown 5xx"], @hosted.outcomes.grep(/row-1/)
+      assert_equal 2, @hosted.verifies.length
+      assert_equal ["row-1 unknown 5xx", *own], @hosted.outcomes.sort
     end
   end
 
