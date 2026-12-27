@@ -9,6 +9,7 @@ require "minitest/autorun"
 require "json"
 require "stringio"
 require "digest"
+require "timeout"
 require_relative "../lib/agentadmit"
 
 module ActionMoneyHelpers
@@ -678,6 +679,48 @@ class ActionMoneyMiddlewareTest < Minitest::Test
     refute_same input, env["rack.input"]
   end
 
+  # A pipe answers to rewind and raises Errno::ESPIPE when it is called.
+  def test_a_pipe_is_read_when_the_length_can_prove_it_whole
+    length = PAYLOAD.bytesize.to_s
+    [[0, length, true], [5, length, false], [0, nil, false]].each do |consumed, declared, accepted|
+      [[{ action_money: money_option }, 500], [{ action_summary: "Pay" }, 400]].each do |option, refused|
+        reader, writer = IO.pipe
+        writer.write(PAYLOAD)
+        writer.close
+        assert_raises(Errno::ESPIPE) { reader.rewind }
+        reader.read(consumed)
+        requests = []
+        middleware, seen = build(ok, requests, scope_for: "write:payments", **option)
+        response = middleware.call(env_for(input: reader, length: declared))
+        name = [consumed, declared, option.keys].inspect
+        if accepted
+          assert_equal 200, response[0], name
+          assert_equal "sha256:#{Digest::SHA256.hexdigest(PAYLOAD)}", sent(requests)["request_digest"]
+          assert_equal PAYLOAD, seen.first[:body]
+        else
+          assert_equal refused, response[0], name
+          assert_empty requests, name
+          assert_empty seen, name
+        end
+      ensure
+        reader&.close
+      end
+    end
+  end
+
+  def test_a_stream_that_raises_stop_iteration_is_not_a_whole_body
+    [[{ action_money: money_option }, 500], [{ action_summary: "Pay" }, 400]].each do |option, refused|
+      pieces = ["{\"part\":"]
+      input = Object.new
+      input.define_singleton_method(:read) { |*_args| pieces.shift || raise(StopIteration) }
+      requests = []
+      middleware, seen = build(ok, requests, scope_for: "write:payments", **option)
+      assert_equal refused, middleware.call(env_for(input: input, length: nil))[0]
+      assert_empty requests
+      assert_empty seen
+    end
+  end
+
   def test_a_reader_cannot_alter_the_bytes_for_the_next_one
     requests = []
     tamper = lambda do |env|
@@ -1028,13 +1071,16 @@ class ActionMoneyRequestStateTest < Minitest::Test
         second = nil
         overlapping = lambda do |env|
           first = Thread.new { plain.call(env) }
-          assert entered.pop(timeout: 5), "#{name}: the first attempt reaches the app"
+          Timeout.timeout(5, nil, "#{name}: the first attempt never reached the app") { entered.pop }
           # Copied now, while the first attempt is in the app.
           attempt = env.public_send(copy)
           second = plain.call(attempt)
           refute attempt.key?("agentadmit.auth_type"), name if confirmed && copy == :dup
           release << true
           first.value
+        ensure
+          release << true
+          first&.join(5)
         end
         options = kind == AgentAdmit::Middleware ? { scope_for: "write:payments" } : { required_scope: "write:payments" }
         outer = kind.new(overlapping, **options)

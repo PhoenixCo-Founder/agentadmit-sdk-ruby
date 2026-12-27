@@ -142,7 +142,9 @@ module AgentAdmit
     # Run the downstream app of a {Middleware} that passed a call on. The new
     # hand-off is kept for this fiber, not on the env: the caller holds the
     # same env, and a second attempt it starts before this one returned finds
-    # the record that was taken.
+    # the record that was taken. A middleware without options further in that
+    # is reached on another fiber or thread finds it too: a call that spent a
+    # confirmation is then refused before the app, any other verified again.
     #
     def during_passed_call(env, token)
       taken = current_call(env)

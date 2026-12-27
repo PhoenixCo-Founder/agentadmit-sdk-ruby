@@ -364,8 +364,10 @@ module AgentAdmit
       bytes = String.new(encoding: Encoding::BINARY)
       if input.respond_to?(:read)
         begin
-          input.rewind if input.respond_to?(:rewind)
-          loop do
+          rewind_input(input, declared)
+          # Not Kernel#loop: it ends quietly on a StopIteration the stream
+          # raises, and the bytes so far would pass for the whole body.
+          while true # rubocop:disable Style/InfiniteLoop
             wanted = [BODY_CHUNK_BYTES, @max_body_bytes + 1 - bytes.bytesize].min
             chunk = input.read(wanted)
             break if chunk.nil?
@@ -408,6 +410,16 @@ module AgentAdmit
       end
 
       bytes.freeze
+    end
+
+    # To the start of the body. A stream that has the method and cannot seek
+    # (a pipe) is read from where it is when the request declares a length:
+    # one that an earlier reader took bytes from then comes up short and is
+    # refused. Without a length that cannot be told, so the error stands.
+    def rewind_input(input, declared)
+      input.rewind if input.respond_to?(:rewind)
+    rescue Errno::ESPIPE
+      raise if declared.nil?
     end
 
     # CONTENT_LENGTH as an Integer, or nil when the request gives none.
