@@ -1106,7 +1106,7 @@ class ActionMoneyRequestStateTest < Minitest::Test
     payload = '{"invoice":"inv_1"}'
     second_answer = active("audit_row_id" => "row_2", "scopes" => ["read:other"])
     refused = active("error" => "bound_exceeded")
-    [second_answer, refused].each do |answer|
+    [second_answer, refused].product([false, true]).each do |answer, copied_late|
       %i[configured consent between_plains no_token].each do |shape|
         entered = Queue.new
         release = Queue.new
@@ -1142,19 +1142,21 @@ class ActionMoneyRequestStateTest < Minitest::Test
           target.instance_variable_set(:@client, client_for([accepted, ok(answer)]))
         end
         overlapping = lambda do |env|
-          env = env.dup
+          first_env = env = env.dup
           second = Thread.new do
             Timeout.timeout(5) { entered.pop }
+            # Copied now, while the first app is in the middle of the body.
+            env = env.dup if copied_late
             env["HTTP_AUTHORIZATION"] = nil if shape == :no_token
             2.times { target.call(env) }
           ensure
             release << true
           end
-          target.call(env).tap { second.value }
+          target.call(first_env).tap { second.value }
         end
         outer = stack.call(overlapping)
         outer.instance_variable_set(:@client, client_for(accepted)) if shape == :between_plains
-        name = [shape, answer["error"]].inspect
+        name = [shape, answer["error"], copied_late].inspect
         assert_equal ["first"], outer.call(env_for(body: payload))[2], name
         assert_equal [true, "row_1", payload], read, name
       end
