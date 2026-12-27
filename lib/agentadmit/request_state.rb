@@ -108,7 +108,8 @@ module AgentAdmit
       def settle(response, report:)
         @lock.synchronize do
           @report ||= report
-          @answer = response unless @settled
+          # A copy: a layer further out may write another status into it.
+          @answer = response.dup unless @settled
           @settled = true
         end
       end

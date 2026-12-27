@@ -280,6 +280,12 @@ class ConsentGateOutcomeTest < Minitest::Test
     end
   end
 
+  def test_a_status_changed_afterwards_is_not_the_one_reported
+    app = scope(answer(503))
+    consent(->(e) { app.call(e).tap { |response| response[0] = 200 } }, report_outcome: true).call(env)
+    assert_equal ["row-1 unknown 5xx"], @hosted.outcomes
+  end
+
   def test_the_gate_alone_reports_its_own_run_too
     # Also when the one that goes by the call is the Railtie's, without options.
     [->(app) { scope(app) }, ->(app) { wire(AgentAdmit::Middleware.new(app)) }].each do |inner|
