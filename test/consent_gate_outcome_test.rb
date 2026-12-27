@@ -260,24 +260,39 @@ class ConsentGateOutcomeTest < Minitest::Test
     end
   end
 
+  # The retry layer directly behind the gate, and behind one more reporter.
+  def in_front_of(retrying, &check)
+    [consent(retrying, report_outcome: true),
+     consent(scope(retrying, report_outcome: true), report_outcome: true)].each do |stack|
+      @hosted.verifies.clear
+      @hosted.outcomes.clear
+      check.call(stack)
+    end
+  end
+
   def test_each_attempt_of_a_retry_reports_its_own_answer
-    said = [503, 200]
+    said = nil
     app = scope(->(_) { [said.shift, {}, []] }, report_outcome: true)
-    retrying = ->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }
-    assert_equal 200, consent(retrying, report_outcome: true).call(env)[0]
-    assert_equal ["row-1 unknown 5xx", "row-2 executed 2xx"], @hosted.outcomes
+    in_front_of(->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }) do |stack|
+      said = [503, 200]
+      assert_equal 200, stack.call(env)[0]
+      assert_equal ["row-1 unknown 5xx", "row-2 executed 2xx"], @hosted.outcomes
+    end
   end
 
   def test_an_attempt_that_raised_is_not_reported_by_the_answer_of_the_next
-    said = [-> { raise "x" }, -> { [200, {}, []] }]
+    said = nil
     app = scope(->(_) { said.shift.call }, report_outcome: true)
     retrying = lambda do |e|
       app.call(e)
     rescue RuntimeError
       app.call(e)
     end
-    assert_equal 200, consent(retrying, report_outcome: true).call(env)[0]
-    assert_equal ["row-2 executed 2xx"], @hosted.outcomes
+    in_front_of(retrying) do |stack|
+      said = [-> { raise "x" }, -> { [200, {}, []] }]
+      assert_equal 200, stack.call(env)[0]
+      assert_equal ["row-2 executed 2xx"], @hosted.outcomes
+    end
   end
 
   # --- the scope group ------------------------------------------------------

@@ -289,11 +289,15 @@ module AgentAdmit
       response
     end
 
-    # Pass on a call CallerConsent verified. Its row is this middleware's to
-    # report from here on, also when the app raises and nothing is reported.
+    # Pass on a call CallerConsent verified. On the way out its row is the
+    # innermost reporting middleware's: that one saw the answer of this very
+    # call. It takes the row also when the app raised and nothing is reported.
     def go_by(consented, env, token)
-      report = @report_outcome && consented.claim_report
-      response = RequestState.during_passed_call(env, token) { @app.call(env) }
+      begin
+        response = RequestState.during_passed_call(env, token) { @app.call(env) }
+      ensure
+        report = @report_outcome && consented.claim_report
+      end
       RequestState.report_response(@client, consented.audit_row_id, response) if report
       response
     end
