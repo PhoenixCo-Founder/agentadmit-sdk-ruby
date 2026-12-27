@@ -39,6 +39,10 @@ module AgentAdmit
       agentadmit.consent_binding
     ].freeze
 
+    # Fiber-local (Thread#[]): the record on the env and the hand-off made
+    # from it, while a {Middleware} that passed the call on is calling the app.
+    HAND_OFF = :agentadmit_hand_off
+
     ##
     # What a middleware leaves on the env while it is calling the app, for the
     # middlewares further in: the digest of the agent token it decided for. It
@@ -68,8 +72,9 @@ module AgentAdmit
     ##
     # The record of an accepted verification (`agentadmit.verified_call`):
     # also copies of the method and the path, and whether the call spent a
-    # confirmation. It is good for one dispatch: the {Middleware} that takes
-    # it hands a new one ({#next_call}) to its own downstream call.
+    # confirmation. It is good for one dispatch. The {Middleware} that takes
+    # it leaves it on the env, taken, and hands a new one ({#next_call}) to
+    # its own downstream call only ({RequestState.during_passed_call}).
     #
     class VerifiedCall < TokenRecord
       def initialize(env, token, confirmed:)
@@ -91,10 +96,23 @@ module AgentAdmit
         return :verify unless for?(token) && @method == env["REQUEST_METHOD"].to_s &&
                               @path == env["PATH_INFO"].to_s
 
-        first = @lock.synchronize { !@taken && (@taken = true) }
+        first = @lock.synchronize do
+          !@taken && (@running_on = env.object_id) && (@taken = true)
+        end
         return :pass_on if first
 
         @confirmed ? :refuse : :verify
+      end
+
+      # The dispatch that took this record returned or raised.
+      def dispatch_ended
+        @running_on = nil
+      end
+
+      # Whether the dispatch that took this record is still running on this
+      # very env (not on a copy of it).
+      def running_on?(env)
+        @running_on == env.object_id
       end
 
       def next_call(env, token)
@@ -120,27 +138,43 @@ module AgentAdmit
       during(env, "agentadmit.consent_binding", TokenRecord.new(token), &app)
     end
 
-    # Run the downstream app of a {Middleware} that passed a call on.
-    def during_passed_call(env, token, &app)
-      record = env["agentadmit.verified_call"].next_call(env, token)
-      during(env, "agentadmit.verified_call", record, &app)
+    ##
+    # Run the downstream app of a {Middleware} that passed a call on. The new
+    # hand-off is kept for this fiber, not on the env: the caller holds the
+    # same env, and a second attempt it starts before this one returned finds
+    # the record that was taken.
+    #
+    def during_passed_call(env, token)
+      taken = current_call(env)
+      child = taken.next_call(env, token)
+      earlier = Thread.current[HAND_OFF]
+      Thread.current[HAND_OFF] = [env["agentadmit.verified_call"], child]
+      yield
+    ensure
+      Thread.current[HAND_OFF] = earlier
+      taken&.dispatch_ended
+    end
+
+    # The record the next {Middleware} on this fiber takes: the hand-off of
+    # the one that passed this call on, otherwise the record on the env.
+    def current_call(env)
+      record = env["agentadmit.verified_call"]
+      parent, child = Thread.current[HAND_OFF]
+      !child.nil? && parent.equal?(record) ? child : record
     end
 
     def during(env, key, record)
-      earlier = env[key]
       env[key] = record
       yield
     ensure
       record.finish
-      if env[key].equal?(record)
-        earlier.nil? ? env.delete(key) : env[key] = earlier
-      end
+      env.delete(key) if env[key].equal?(record)
     end
 
     # What a {Middleware} mounted without options does with this call: see
     # {VerifiedCall#take}.
     def take_verified_call(env, token)
-      record = env["agentadmit.verified_call"]
+      record = current_call(env)
       record.instance_of?(VerifiedCall) ? record.take(env, token) : :verify
     end
 
@@ -166,8 +200,12 @@ module AgentAdmit
     end
 
     # A second dispatch of a confirmed call was refused: its results go, the
-    # record that says so stays for the next one.
+    # record that says so stays for the next one. When the first dispatch is
+    # still running on this same env, the results are what it reads: they stay.
     def clear_for_refused_dispatch(env)
+      record = current_call(env)
+      return if record.instance_of?(VerifiedCall) && record.running_on?(env)
+
       (AGENT_KEYS - %w[agentadmit.verified_call]).each { |key| env.delete(key) }
       clear_consent(env)
     end

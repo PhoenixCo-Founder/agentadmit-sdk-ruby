@@ -983,13 +983,132 @@ class ActionMoneyRequestStateTest < Minitest::Test
     requests = []
     accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
     second = AgentAdmit::Middleware.new(->(_env) { runs += 1; [200, {}, ["ok"]] })
-    first = AgentAdmit::Middleware.new(->(env) { second.call(env); second.call(env) })
+    first = AgentAdmit::Middleware.new(lambda { |env|
+      second.call(env)
+      assert_equal "agent", env["agentadmit.auth_type"]
+      # The first dispatch is over: the refusal leaves no results.
+      second.call(env).tap { refute env.key?("agentadmit.auth_type") }
+    })
     outer = AgentAdmit::Middleware.new(first, scope_for: "write:payments")
     [second, first].each { |m| m.instance_variable_set(:@client, client_for(ok, requests)) }
     outer.instance_variable_set(:@client, client_for(accepted))
     assert_equal 500, outer.call(env_for)[0]
     assert_equal 1, runs
     assert_empty requests
+  end
+
+  # A layer that starts a second attempt while the first one is in the app.
+  def test_an_overlapping_attempt_does_not_run_a_confirmed_action_twice
+    confirmation = { "action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true } }
+    [[confirmation, true], [{}, false]].each do |extra, confirmed|
+      [AgentAdmit::Middleware, AgentAdmit::CallerConsent].product([1, 2], %i[itself dup]).each do |kind, plains, copy|
+        # An attempt that verifies again clears the env it runs on, so the
+        # unconfirmed case is run on copies only.
+        next if !confirmed && copy == :itself
+
+        name = [kind, plains, copy, confirmed].inspect
+        entered = Queue.new
+        release = Queue.new
+        runs = Queue.new
+        plain_requests = []
+        app = lambda do |env|
+          first = runs.empty?
+          runs << 1
+          if first
+            entered << true
+            release.pop
+          end
+          [200, {}, [env["agentadmit.auth_type"].to_s, env["agentadmit.scope_used"].to_s]]
+        end
+        plain = (1..plains).reduce(app) do |inside, _|
+          AgentAdmit::Middleware.new(inside).tap do |m|
+            m.instance_variable_set(:@client, client_for(ok, plain_requests))
+          end
+        end
+        second = nil
+        overlapping = lambda do |env|
+          first = Thread.new { plain.call(env) }
+          assert entered.pop(timeout: 5), "#{name}: the first attempt reaches the app"
+          # Copied now, while the first attempt is in the app.
+          attempt = env.public_send(copy)
+          second = plain.call(attempt)
+          refute attempt.key?("agentadmit.auth_type"), name if confirmed && copy == :dup
+          release << true
+          first.value
+        end
+        options = kind == AgentAdmit::Middleware ? { scope_for: "write:payments" } : { required_scope: "write:payments" }
+        outer = kind.new(overlapping, **options)
+        outer.instance_variable_set(:@client, client_for(ok(active(extra))))
+        answer = outer.call(env_for(body: "{}"))
+
+        assert_equal [200, {}, ["agent", "write:payments"]], answer, "#{name}: the first run keeps its results"
+        if confirmed
+          assert_equal 1, runs.size, name
+          assert_equal 500, second[0], name
+          assert_equal "server_error", error_of(second)["error"]
+          assert_empty plain_requests, name
+        else
+          assert_equal 2, runs.size, name
+          assert_equal 200, second[0], name
+          refute_empty plain_requests, "#{name}: verified again"
+        end
+        assert_nil Thread.current[AgentAdmit::RequestState::HAND_OFF]
+      end
+    end
+  end
+
+  # The app moves to another fiber between two middlewares without options.
+  def test_a_confirmed_call_that_changes_fiber_between_two_plain_middlewares_is_refused
+    runs = 0
+    accepted = ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
+    second = AgentAdmit::Middleware.new(->(_env) { runs += 1; [200, {}, ["ok"]] })
+    first = AgentAdmit::Middleware.new(->(env) { Fiber.new { second.call(env) }.resume })
+    outer = AgentAdmit::Middleware.new(first, scope_for: "write:payments")
+    outer.instance_variable_set(:@client, client_for(accepted))
+    assert_equal 500, outer.call(env_for)[0]
+    assert_equal 0, runs
+  end
+
+  # A middleware further in that verified again: its own record counts.
+  def test_a_hand_off_belongs_to_the_record_it_was_made_from
+    state = AgentAdmit::RequestState
+    env = env_for
+    state.during_verified_call(env, TOKEN, confirmed: false) do
+      assert_equal :pass_on, state.take_verified_call(env, TOKEN)
+      state.during_passed_call(env, TOKEN) do
+        state.during_verified_call(env, TOKEN, confirmed: true) do
+          assert_equal :pass_on, state.take_verified_call(env, TOKEN)
+          assert_equal :refuse, state.take_verified_call(env, TOKEN)
+        end
+      end
+    end
+  end
+
+  def test_a_record_ends_only_itself
+    state = AgentAdmit::RequestState
+    env = env_for
+    other = state::TokenRecord.new(TOKEN)
+    state.during_consent(env, TOKEN) { env["agentadmit.consent_binding"] = other }
+    assert_same other, env["agentadmit.consent_binding"]
+    assert other.live?
+  end
+
+  def test_a_hand_off_ends_when_the_app_raises
+    raising = AgentAdmit::Middleware.new(->(_env) { raise "app" })
+    answers = []
+    layer = lambda do |env|
+      assert_raises(RuntimeError) { raising.call(env) }
+      assert_nil Thread.current[AgentAdmit::RequestState::HAND_OFF]
+      answers << raising.call(env)
+      # The first attempt is over: the refusal leaves no results.
+      refute env.key?("agentadmit.auth_type")
+      answers.last
+    end
+    outer = AgentAdmit::Middleware.new(layer, scope_for: "write:payments")
+    outer.instance_variable_set(:@client, client_for(
+      ok(active("action_confirmation" => { "action_session_id" => "asess_a", "consumed" => true }))
+    ))
+    assert_equal 500, outer.call(env_for)[0]
   end
 
   def test_a_verdict_does_not_outlive_the_caller_consent_that_decided_it
@@ -1102,8 +1221,10 @@ class ActionMoneyRequestStateTest < Minitest::Test
     denied = ok(active("consent" => { "granted" => false }))
     unknown = ok(active("consent" => nil))
     granted = ok(active("consent" => { "granted" => true, "source" => "newer" }))
+    limited = FakeResponse.new("429", { "Retry-After" => "0" }, "{}")
+    # Three: the first try and its two automatic retries.
     firsts = { "a 502" => [FakeResponse.new("503", {}, "{}"), {}],
-               "a rate limit" => [FakeResponse.new("429", { "Retry-After" => "0" }, "{}"), {}],
+               "a rate limit" => [[limited] * 3, {}],
                "another token" => [granted, { "HTTP_AUTHORIZATION" => "Bearer ag_at_changed" }],
                "no token" => [nil, { "HTTP_AUTHORIZATION" => nil }] }
     cases = { denied => 403, unknown => 503, granted => 200 }.to_a.product(firsts.to_a, %i[itself dup])
@@ -1113,14 +1234,17 @@ class ActionMoneyRequestStateTest < Minitest::Test
       read_by_hook = nil
       inner = AgentAdmit::Middleware.new(->(env) { runs << env.dup; [200, {}, ["ok"]] },
                                          scope_for: ->(env) { read_by_hook = env["agentadmit.consent"]; "write:payments" })
-      inner.instance_variable_set(:@client, client_for([first, second].compact, requests))
+      inner.instance_variable_set(:@client, client_for([first, second].flatten(1).compact, requests))
       layer = lambda do |env|
         original = env["HTTP_AUTHORIZATION"]
         # Each attempt on the env itself, or on its own copy of it.
-        begin
-          inner.call(env.public_send(copy).merge!(change))
-        rescue AgentAdmit::RateLimitError
-          runs.clear
+        attempt = env.public_send(copy).merge!(change)
+        if name == "a rate limit"
+          assert_raises(AgentAdmit::RateLimitError) { inner.call(attempt) }
+          assert_empty runs, name
+          assert_equal 3, requests.length, name
+        else
+          inner.call(attempt)
         end
         runs.clear
         env["HTTP_AUTHORIZATION"] = original
