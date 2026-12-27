@@ -263,7 +263,7 @@ module AgentAdmit
       status = response.code.to_i
       raise IntrospectionError, "#{op} returned #{status}" if status >= 400
 
-      JSON.parse(response.body)
+      JSON.parse(response.body.to_s)
     rescue JSON::ParserError
       raise IntrospectionError, "#{op} returned an unparseable response"
     end

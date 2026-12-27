@@ -237,6 +237,110 @@ module AgentAdmit
   class ConfigurationError < Error; end
 
   ##
+  # The app's action money could not be used (SDK 1.16.0), so the call was
+  # not sent for verification. Raised by {IntrospectionClient#verify} and
+  # {ActionMoney.from}; {Middleware} answers the agent with HTTP 500
+  # `server_error` and the fixed sentence of {#message}: it is the app's
+  # value, not the agent's token.
+  #
+  # {#reason} is `:raised` (the app's callable raised), `:unusable_value`
+  # (not nil, an {ActionMoney}, or a well-formed Hash) or `:no_scope` (money
+  # on a call that names no scope, or one longer than 120 characters).
+  # What the app's own code raised is on {#app_error} and never on `cause`,
+  # so it is not printed with this error or sent to the agent.
+  #
+  class ActionMoneyOptionError < Error
+    CODE = "server_error"
+    MESSAGES = {
+      raised: "The action money option failed, so this call was not sent for verification.",
+      unusable_value: "The action money option returned an unusable value: it must be nil, or an " \
+                      "amount and a currency as non-empty strings with an optional payee string.",
+      no_scope: "Action money was given for a call that names no scope."
+    }.freeze
+
+    # @return [Symbol] :raised, :unusable_value or :no_scope
+    attr_reader :reason
+    # @return [Exception, nil] what the app's own code raised, if anything
+    attr_reader :app_error
+
+    def initialize(reason = :unusable_value, app_error: nil)
+      reason = :unusable_value unless MESSAGES.key?(reason)
+      super(MESSAGES.fetch(reason))
+      @reason = reason
+      @app_error = app_error
+    end
+
+    def code
+      CODE
+    end
+  end
+
+  ##
+  # The hosted verify route refused an action field this app sent (SDK
+  # 1.16.0): HTTP 400 `invalid_request` with an `invalid_fields` list that
+  # names only action fields (an amount, currency or payee in a form the
+  # hosted service does not accept). A subclass of {IntrospectionError}, so
+  # an existing rescue keeps working; {Middleware} answers the agent with
+  # HTTP 500 `server_error` and the field names (before 1.16.0: a 502).
+  #
+  # {#message} is fixed words plus the field names. The hosted description
+  # is free text: it is on {#description} for the app's own logs and is not
+  # sent to the agent.
+  #
+  class ActionFieldsRejectedError < IntrospectionError
+    CODE = "server_error"
+    # The names the hosted verify route can list for an action field: its
+    # own three, and the action-sessions names it refuses on verify.
+    ACTION_FIELD_NAMES = %w[action_amount action_currency action_payee amount currency payee].freeze
+
+    # @return [Array<String>] the refused field names
+    attr_reader :invalid_fields
+    # @return [String, nil] the hosted error_description
+    attr_reader :description
+
+    def initialize(invalid_fields, description: nil)
+      @invalid_fields = invalid_fields.dup.freeze
+      @description = description.is_a?(String) ? description : nil
+      super("AgentAdmit refused the action fields this app sent: #{@invalid_fields.join(', ')}.")
+    end
+
+    def code
+      CODE
+    end
+  end
+
+  ##
+  # The request body could not be used for a confirm-each-time call (SDK
+  # 1.16.0). Raised and answered inside {Middleware}: `request_too_large`
+  # (HTTP 413) for a body over the limit, and for a body that cannot be read
+  # whole `invalid_request` (HTTP 400) on a summary-only route or
+  # `server_error` (HTTP 500) on a route with a money option.
+  #
+  class RequestBodyError < Error
+    attr_reader :status, :code
+
+    def initialize(message, status:, code:)
+      super(message)
+      @status = status
+      @code = code
+    end
+
+    def self.too_large(max_bytes)
+      new("The request body is larger than the #{max_bytes} bytes this route accepts.",
+          status: 413, code: "request_too_large")
+    end
+
+    def self.unreadable(money:)
+      if money
+        new("The request body could not be read, so this call was not sent for verification.",
+            status: 500, code: "server_error")
+      else
+        new("The request body could not be read.", status: 400, code: "invalid_request")
+      end
+    end
+  end
+
+  ##
   # Raised when an inbound alert webhook fails X-AgentAdmit-Signature
   # verification.
   #
@@ -299,6 +403,8 @@ module AgentAdmit
 end
 
 require_relative "agentadmit/config"
+require_relative "agentadmit/action_money"
+require_relative "agentadmit/request_state"
 require_relative "agentadmit/introspection_client"
 require_relative "agentadmit/app_attested_presence"
 require_relative "agentadmit/tokens_client"

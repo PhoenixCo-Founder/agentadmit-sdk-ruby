@@ -306,7 +306,7 @@ class MiddlewareTelemetryTest < Minitest::Test
     status, headers, resp = mw.call(agent_env)
 
     assert_equal 403, status
-    assert_equal "application/json", headers["Content-Type"]
+    assert_equal "application/json", headers["content-type"]
     parsed = parse(resp)
     assert_equal "bound_exceeded", parsed["error"]
     assert_equal "Per-connection call bound exhausted", parsed["error_description"]
