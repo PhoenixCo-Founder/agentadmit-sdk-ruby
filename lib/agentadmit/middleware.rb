@@ -172,7 +172,7 @@ module AgentAdmit
     def handle(env, auth, agent)
       if agent
         # Strip the scheme prefix (case-insensitively) to get the bare token.
-        token = auth.sub(/\Abearer /i, "").strip
+        token = auth.sub(/\Abearer/i, "").strip
         # Mounted without options, inside an AgentAdmit middleware that
         # verified this very call: nothing to add, nothing to clear.
         if plain?
@@ -184,6 +184,7 @@ module AgentAdmit
           end
         end
 
+        shared = false
         consented = body_route? ? nil : RequestState.consented_verify(env, token)
         call_keys = RequestState.snapshot(env) if consented
 
@@ -199,61 +200,63 @@ module AgentAdmit
           if consented&.answers?(env, scope)
             RequestState.restore(env, call_keys)
             case RequestState.take_verified_call(env, token)
-            when :pass_on then return go_by(consented, env, token)
+            when :pass_on then shared = true
             when :refuse  then return refuse_second_run(env)
-            end
             # Called again by a layer in between: verified anew.
-            RequestState.clear_for_agent_pass(env)
-          end
-          summary = resolve_action_summary(env, body)
-          money = resolve_action_money(env, body)
-          offer_body(env, body)
-
-          options = { scope_used: scope,
-                      endpoint: env["PATH_INFO"],
-                      method: env["REQUEST_METHOD"],
-                      action_attestation_id:
-                        IntrospectionClient.action_attestation_from_env(env),
-                      request_digest: IntrospectionClient.request_digest_for(body),
-                      action_summary: summary }
-          # Passed only when there is money, so a client subclass whose
-          # verify predates the keyword still decides every other call.
-          options[:action_money] = money if money
-          # Consent first: a verdict that has changed since CallerConsent's
-          # verify is answered before a confirmation is staged or spent.
-          options[:consent_first] = true if carried_consent
-          result = @client.verify(token, **options)
-
-          if carried_consent
-            # A consent-first answer carries the verdict. The one from
-            # CallerConsent's own verify is not used in its place.
-            unless explicit_verdict?(result.consent)
-              return refuse(503, "consent_unavailable", "Consent check failed")
+            else RequestState.clear_for_agent_pass(env)
             end
-            unless result.consent["granted"]
-              return refuse(403, "consent_not_granted",
-                            "The data owner has not enabled external agent access.")
-            end
-            env["agentadmit.consent"] = result.consent
-            env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
           end
+          unless shared
+            summary = resolve_action_summary(env, body)
+            money = resolve_action_money(env, body)
+            offer_body(env, body)
 
-          env["agentadmit.auth_type"] = "agent"
-          env["agentadmit.user_id"] = result.user_id
-          env["agentadmit.scopes"] = result.scopes
-          env["agentadmit.connection_id"] = result.connection_id
-          env["agentadmit.agent_label"] = result.agent_label
-          env["agentadmit.presence"] = result.presence
-          env["agentadmit.audit_row_id"] = result.audit_row_id
-          env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
-          # Only set when the hosted service actually SPENT a confirmation on
-          # this call; the key stays absent otherwise, so `env.key?` is a
-          # truthful test.
-          if result.action_confirmation
-            env["agentadmit.action_confirmation"] = result.action_confirmation
+            options = { scope_used: scope,
+                        endpoint: env["PATH_INFO"],
+                        method: env["REQUEST_METHOD"],
+                        action_attestation_id:
+                          IntrospectionClient.action_attestation_from_env(env),
+                        request_digest: IntrospectionClient.request_digest_for(body),
+                        action_summary: summary }
+            # Passed only when there is money, so a client subclass whose
+            # verify predates the keyword still decides every other call.
+            options[:action_money] = money if money
+            # Consent first: a verdict that has changed since CallerConsent's
+            # verify is answered before a confirmation is staged or spent.
+            options[:consent_first] = true if carried_consent
+            result = @client.verify(token, **options)
+
+            if carried_consent
+              # A consent-first answer carries the verdict. The one from
+              # CallerConsent's own verify is not used in its place.
+              unless explicit_verdict?(result.consent)
+                return refuse(503, "consent_unavailable", "Consent check failed")
+              end
+              unless result.consent["granted"]
+                return refuse(403, "consent_not_granted",
+                              "The data owner has not enabled external agent access.")
+              end
+              env["agentadmit.consent"] = result.consent
+              env["agentadmit.caller_class"] = CallerConsent::EXTERNAL_AGENT
+            end
+
+            env["agentadmit.auth_type"] = "agent"
+            env["agentadmit.user_id"] = result.user_id
+            env["agentadmit.scopes"] = result.scopes
+            env["agentadmit.connection_id"] = result.connection_id
+            env["agentadmit.agent_label"] = result.agent_label
+            env["agentadmit.presence"] = result.presence
+            env["agentadmit.audit_row_id"] = result.audit_row_id
+            env["agentadmit.consumed_receipt"] = result.consumed_receipt if result.consumed_receipt
+            # Only set when the hosted service actually SPENT a confirmation on
+            # this call; the key stays absent otherwise, so `env.key?` is a
+            # truthful test.
+            if result.action_confirmation
+              env["agentadmit.action_confirmation"] = result.action_confirmation
+            end
+            env["agentadmit.scope_used"] = scope if String === scope && !scope.empty?
+            env["agentadmit.action_money_sent"] = true if money
           end
-          env["agentadmit.scope_used"] = scope if String === scope && !scope.empty?
-          env["agentadmit.action_money_sent"] = true if money
         rescue RequestBodyError => e
           return refuse(e.status, e.code, e.message)
         rescue ActionMoneyOptionError => e
@@ -276,6 +279,9 @@ module AgentAdmit
         RequestState.clear_for_tokenless_pass(env)
         return @app.call(env)
       end
+
+      # Outside the rescues above: what the app raises is the app's own.
+      return go_by(consented, env, token) if shared
 
       confirmed = !result.action_confirmation.nil?
       response = RequestState.during_verified_call(env, token, confirmed: confirmed) { @app.call(env) }

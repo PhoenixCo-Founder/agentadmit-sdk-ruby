@@ -91,7 +91,11 @@ module AgentAdmit
       # and the attestation on this env would ask nothing new.
       def answers?(env, scope)
         (nil.equal?(scope) || (String === scope && (scope.empty? || scope == @scope))) &&
-          @attestation == IntrospectionClient.action_attestation_from_env(env)
+          same_attestation?(env)
+      end
+
+      def same_attestation?(env)
+        @attestation == IntrospectionClient.action_attestation_from_env(env)
       end
 
       def claim_report
@@ -136,7 +140,8 @@ module AgentAdmit
       end
 
       def same_call?(env, token)
-        for?(token) && @method == env["REQUEST_METHOD"].to_s && @path == env["PATH_INFO"].to_s
+        for?(token) && @method == env["REQUEST_METHOD"].to_s && @path == env["PATH_INFO"].to_s &&
+          (@consented.nil? || @consented.same_attestation?(env))
       end
 
       def next_call(env, token)

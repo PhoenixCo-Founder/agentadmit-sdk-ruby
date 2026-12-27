@@ -210,9 +210,11 @@ class ConsentGateOutcomeTest < Minitest::Test
     { "HTTP_AUTHORIZATION" => "Bearer ag_at_two", "REQUEST_METHOD" => "DELETE", "PATH_INFO" => "/y",
       "HTTP_X_AGENTADMIT_ACTION_ATTESTATION" => "att_1" }.each do |key, value|
       setup
-      app = scope(answer(200))
-      consent(->(e) { app.call(e.merge(key => value)) }).call(env)
-      assert_equal 2, @hosted.verifies.length, key
+      # A scoped one, and one without options as the Railtie mounts it.
+      [scope(answer(200)), wire(AgentAdmit::Middleware.new(answer(200)))].each_with_index do |app, index|
+        consent(->(e) { app.call(e.merge(key => value)) }).call(env)
+        assert_equal 2 * (index + 1), @hosted.verifies.length, key
+      end
     end
   end
 
@@ -225,6 +227,14 @@ class ConsentGateOutcomeTest < Minitest::Test
     assert_raises(RuntimeError) { consent(->(e) { kept = e.dup; raise "x" }).call(env) }
     app.call(kept)
     assert_equal 4, @hosted.verifies.length
+  end
+
+  def test_what_the_app_raises_leaves_both_middlewares_as_it_is
+    [AgentAdmit::IntrospectionError, AgentAdmit::InvalidTokenError].each do |kind|
+      app = scope(->(_) { raise kind, "the app's own" }, report_outcome: true)
+      assert_equal "the app's own", assert_raises(kind) { consent(app, report_outcome: true).call(env) }.message
+    end
+    assert_equal [2, []], [@hosted.verifies.length, @hosted.outcomes]
   end
 
   def test_a_middleware_behind_a_middleware_still_verifies
@@ -295,7 +305,7 @@ class ConsentGateOutcomeTest < Minitest::Test
   # --- the credential and the class -----------------------------------------
 
   def test_an_agent_token_is_seen_however_it_is_spaced
-    ["bearer ag_at_one", "Bearer  ag_at_one", "Bearer \t ag_at_one "].each do |authorization|
+    ["bearer ag_at_one", "Bearer  ag_at_one", "Bearer \t ag_at_one ", "Bearer\tag_at_one"].each do |authorization|
       setup
       seen = nil
       app = ->(e) { seen = e["agentadmit.auth_type"]; [200, {}, []] }

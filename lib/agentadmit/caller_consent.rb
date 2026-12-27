@@ -158,7 +158,7 @@ module AgentAdmit
 
       if agent
         env["agentadmit.caller_class"] = EXTERNAL_AGENT
-        return call_external_agent(env, auth.sub(/\Abearer /i, "").strip)
+        return call_external_agent(env, auth.sub(/\Abearer/i, "").strip)
       end
 
       caller_class = classify_caller(env)
