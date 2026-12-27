@@ -73,18 +73,20 @@ module AgentAdmit
     ##
     # What {CallerConsent}'s own verify call asked and got (1.16.0), shared by
     # every record of that call: a {Middleware} further in that would ask
-    # nothing new goes by it, and the audit row has one reporter, the
-    # innermost middleware that asks to report it.
+    # nothing new goes by it. The audit row has one report,
+    # when any of them asks for one, by the answer of the run of the app this
+    # call was verified for ({#settle}).
     #
     class ConsentedVerify
-      attr_reader :audit_row_id
+      attr_reader :audit_row_id, :answer
 
       def initialize(env, scope:, audit_row_id:)
         @scope = scope
         @attestation = IntrospectionClient.action_attestation_from_env(env)
         @audit_row_id = audit_row_id
         @lock = Mutex.new
-        @claimed = false
+        @settled = false
+        @report = false
       end
 
       # Whether a verify call for this scope (nil or empty: none declared)
@@ -97,8 +99,22 @@ module AgentAdmit
         @attestation == IntrospectionClient.action_attestation_from_env(env)
       end
 
-      def claim_report
-        @lock.synchronize { !@claimed && (@claimed = true) }
+      ##
+      # A middleware that went by this call is done, with the app's response
+      # or, when the app raised, with nil. The first to say so, the innermost,
+      # saw that very run: a layer further out may have run the app again, on
+      # a call with an audit row of its own.
+      #
+      def settle(response, report:)
+        @lock.synchronize do
+          @report ||= report
+          @answer = response unless @settled
+          @settled = true
+        end
+      end
+
+      def report?
+        @report
       end
     end
 

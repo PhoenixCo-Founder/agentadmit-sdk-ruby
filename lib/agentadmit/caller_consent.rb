@@ -108,9 +108,9 @@ module AgentAdmit
     # @param report_outcome [Boolean] 1.16.0: report the outcome of a
     #   permitted external-agent call by the status of the app's response, as
     #   {Middleware}'s option of the same name does. Off by default. A refused
-    #   call, a person's call and in-app AI report nothing. When a
-    #   {Middleware} behind it goes by the same verify call and has the option
-    #   too, that one reports, by the response it got.
+    #   call, a person's call and in-app AI report nothing. A call
+    #   that a {Middleware} behind it goes by has one report, by the response
+    #   that one got, when either of the two has the option on.
     #
     def initialize(app, resolve_data_owner_id: nil, classify_non_agent: nil,
                    required_scope: nil, scope_group: nil, gate_human: false,
@@ -262,19 +262,20 @@ module AgentAdmit
 
       consented = RequestState::ConsentedVerify.new(env, scope: @required_scope,
                                                          audit_row_id: result.audit_row_id)
-      response = RequestState.during_consent(env, token) do
-        confirmed = !result.action_confirmation.nil?
-        RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
-          @app.call(env)
+      response = nil
+      begin
+        response = RequestState.during_consent(env, token) do
+          confirmed = !result.action_confirmation.nil?
+          RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
+            @app.call(env)
+          end
         end
+      ensure
+        # By the answer of the run this call was verified for, whatever a
+        # layer in between made of it (a second attempt has a row of its own).
+        consented.settle(response, report: @report_outcome)
+        RequestState.report_response(@client, consented.audit_row_id, consented.answer) if consented.report?
       end
-      # Asked for after the app returned: a middleware further in that reports
-      # this row saw the answer of this very call, which a layer in between
-      # may have replaced (a retry has a row of its own).
-      if @report_outcome && consented.claim_report
-        RequestState.report_response(@client, result.audit_row_id, response)
-      end
-      response
     end
 
     ##

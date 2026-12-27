@@ -255,7 +255,7 @@ class ConsentGateOutcomeTest < Minitest::Test
         assert_equal ["row-1 executed 2xx"], @hosted.outcomes
       else
         assert_equal [[200, 200], 2, 2], [answers, runs, @hosted.verifies.length]
-        assert_equal ["row-1 executed 2xx", "row-2 executed 2xx"], @hosted.outcomes
+        assert_equal ["row-2 executed 2xx", "row-1 executed 2xx"], @hosted.outcomes
       end
     end
   end
@@ -276,7 +276,20 @@ class ConsentGateOutcomeTest < Minitest::Test
     in_front_of(->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }) do |stack|
       said = [503, 200]
       assert_equal 200, stack.call(env)[0]
-      assert_equal ["row-1 unknown 5xx", "row-2 executed 2xx"], @hosted.outcomes
+      assert_equal ["row-2 executed 2xx", "row-1 unknown 5xx"], @hosted.outcomes
+    end
+  end
+
+  def test_the_gate_alone_reports_its_own_run_too
+    # Also when the one that goes by the call is the Railtie's, without options.
+    [->(app) { scope(app) }, ->(app) { wire(AgentAdmit::Middleware.new(app)) }].each do |inner|
+      @hosted.outcomes.clear
+      @hosted.verifies.clear
+      said = [503, 200]
+      app = inner.call(->(_) { [said.shift, {}, []] })
+      retrying = ->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }
+      assert_equal 200, consent(retrying, report_outcome: true).call(env)[0]
+      assert_equal [2, ["row-1 unknown 5xx"]], [@hosted.verifies.length, @hosted.outcomes]
     end
   end
 

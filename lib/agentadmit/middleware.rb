@@ -178,7 +178,7 @@ module AgentAdmit
         if plain?
           case RequestState.take_verified_call(env, token)
           when :pass_on
-            return RequestState.during_passed_call(env, token) { @app.call(env) }
+            return go_by(RequestState.consented_verify(env, token), env, token)
           when :refuse
             return refuse_second_run(env)
           end
@@ -289,17 +289,13 @@ module AgentAdmit
       response
     end
 
-    # Pass on a call CallerConsent verified. On the way out its row is the
-    # innermost reporting middleware's: that one saw the answer of this very
-    # call. It takes the row also when the app raised and nothing is reported.
+    # Pass on a call verified further out. When CallerConsent verified it,
+    # CallerConsent reports it, by the answer seen here.
     def go_by(consented, env, token)
-      begin
-        response = RequestState.during_passed_call(env, token) { @app.call(env) }
-      ensure
-        report = @report_outcome && consented.claim_report
-      end
-      RequestState.report_response(@client, consented.audit_row_id, response) if report
-      response
+      response = nil
+      response = RequestState.during_passed_call(env, token) { @app.call(env) }
+    ensure
+      consented&.settle(response, report: @report_outcome)
     end
 
     def refuse_second_run(env)
