@@ -422,7 +422,9 @@ module AgentAdmit
           end
         rescue RequestBodyError
           raise
-        rescue StandardError
+        rescue StandardError, NotImplementedError
+          # NotImplementedError is a ScriptError: a stream class that leaves
+          # out rewind or read raises it.
           raise RequestBodyError.unreadable(money: money_route), cause: nil
         end
       end

@@ -721,6 +721,22 @@ class ActionMoneyMiddlewareTest < Minitest::Test
     end
   end
 
+  def test_a_stream_that_does_not_implement_rewind_or_read_is_unreadable
+    [[{ action_money: money_option }, 500], [{ action_summary: "Pay" }, 400]].each do |option, refused|
+      %i[rewind read].each do |missing|
+        input = StringIO.new(PAYLOAD)
+        holder = Object.new
+        holder.define_singleton_method(:rewind) { missing == :rewind ? raise(NotImplementedError) : input.rewind }
+        holder.define_singleton_method(:read) { |*args| missing == :read ? raise(NotImplementedError) : input.read(*args) }
+        requests = []
+        middleware, seen = build(ok, requests, scope_for: "write:payments", **option)
+        assert_equal refused, middleware.call(env_for(input: holder, length: PAYLOAD.bytesize.to_s))[0], missing
+        assert_empty requests
+        assert_empty seen
+      end
+    end
+  end
+
   def test_a_reader_cannot_alter_the_bytes_for_the_next_one
     requests = []
     tamper = lambda do |env|
