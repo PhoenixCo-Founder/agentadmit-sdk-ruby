@@ -28,6 +28,10 @@ module AgentAdmit
   # `agentadmit.consumed_receipt` of its own verify call, and
   # `agentadmit.scope_used` when it has a required_scope.
   #
+  # An AgentAdmit::Middleware behind it with the same scope (or none), and no
+  # summary or money option, goes by this middleware's verify call: the call
+  # is verified, counted and reported once.
+  #
   # With AgentAdmit::Middleware behind it on a confirm-each-time route: give
   # required_scope to only one of the two. This middleware sends no action
   # summary, digest or money, so a confirmation asked for by its own scoped
@@ -69,7 +73,7 @@ module AgentAdmit
   #
   class CallerConsent
     # RFC 7235: the auth-scheme token is case-insensitive.
-    BEARER_AGENT_RE = /\Abearer ag_at_/i
+    BEARER_AGENT_RE = Middleware::BEARER_AGENT_RE
 
     HUMAN_SESSION  = "human_session"
     IN_APP_AI      = "in_app_ai"
@@ -88,13 +92,21 @@ module AgentAdmit
     # @param required_scope [String, nil] for the external_agent path,
     #   require this scope (403 insufficient_scope if not granted).
     # @param scope_group [String, nil] optional finer-than-class consent
-    #   group for ledger checks.
+    #   group. The verdict a verify call carries is class-wide, so since
+    #   1.16.0 an external agent that verdict permits is also checked against
+    #   this group in the Consent Ledger (one consent check per call),
+    #   fail-closed.
     # @param gate_human [Boolean] also gate the human_session class against a
     #   stored switch. Off by default: the human path belongs to your own
     #   permission model.
+    # @param report_outcome [Boolean] 1.16.0: report the outcome of a
+    #   permitted external-agent call by the status of the app's response, as
+    #   {Middleware}'s option of the same name does. Off by default. A refused
+    #   call, a person's call and in-app AI report nothing.
     #
     def initialize(app, resolve_data_owner_id: nil, classify_non_agent: nil,
-                   required_scope: nil, scope_group: nil, gate_human: false)
+                   required_scope: nil, scope_group: nil, gate_human: false,
+                   report_outcome: false)
       @app = app
       @client = IntrospectionClient.new
       @resolve_data_owner_id = resolve_data_owner_id
@@ -102,6 +114,8 @@ module AgentAdmit
       @required_scope = String === required_scope ? String.new(required_scope).freeze : required_scope
       @scope_group = scope_group
       @gate_human = gate_human
+      @report_outcome = report_outcome
+      @unknown_class_logged = false
     end
 
     ##
@@ -113,8 +127,18 @@ module AgentAdmit
     def classify_caller(env)
       auth = env["HTTP_AUTHORIZATION"] || ""
       return EXTERNAL_AGENT if BEARER_AGENT_RE.match?(auth)
-      return IN_APP_AI if @classify_non_agent && @classify_non_agent.call(env) == IN_APP_AI
+      return HUMAN_SESSION unless @classify_non_agent
 
+      said = @classify_non_agent.call(env)
+      return IN_APP_AI if said == IN_APP_AI
+
+      unless said == HUMAN_SESSION || @unknown_class_logged
+        # Once per middleware. The value may come from a credential, so it is
+        # not printed.
+        @unknown_class_logged = true
+        warn "[AgentAdmit] classify_non_agent returned neither human_session nor in_app_ai; " \
+             "such callers are treated as human sessions"
+      end
       HUMAN_SESSION
     end
 
@@ -134,7 +158,7 @@ module AgentAdmit
 
       if agent
         env["agentadmit.caller_class"] = EXTERNAL_AGENT
-        return call_external_agent(env, auth.sub(/\Abearer /i, ""))
+        return call_external_agent(env, auth.sub(/\Abearer /i, "").strip)
       end
 
       caller_class = classify_caller(env)
@@ -228,24 +252,33 @@ module AgentAdmit
         env["agentadmit.action_confirmation"] = result.action_confirmation
       end
 
-      RequestState.during_consent(env, token) do
+      consented = RequestState::ConsentedVerify.new(env, scope: @required_scope,
+                                                         audit_row_id: result.audit_row_id)
+      report = @report_outcome && consented.claim_report
+      response = RequestState.during_consent(env, token) do
         confirmed = !result.action_confirmation.nil?
-        RequestState.during_verified_call(env, token, confirmed: confirmed) { @app.call(env) }
+        RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
+          @app.call(env)
+        end
       end
+      RequestState.report_response(@client, result.audit_row_id, response) if report
+      response
     end
 
     ##
     # Resolve the external-agent consent verdict, fail-closed. An inline
-    # boolean verdict is authoritative; an absent or malformed one is
-    # resolved through the Consent Ledger (absence is never a grant), using
-    # the owner from the introspection payload.
+    # refusal stands; an inline grant is class-wide and does not speak for a
+    # named scope group, which is asked for in the Consent Ledger. So is an
+    # absent or malformed verdict (absence is never a grant). The owner comes
+    # from the introspection payload.
     #
     # @return [Array] [:granted, verdict Hash] when the class is allowed,
     #   otherwise [:denied | :unavailable, Rack response triple] ready to
     #   return.
     #
     def resolve_external_consent(consent, owner)
-      unless consent.is_a?(Hash) && [true, false].include?(consent["granted"])
+      inline = consent["granted"] if consent.is_a?(Hash)
+      unless inline == false || (inline == true && !scope_group?)
         if !owner.is_a?(String) || owner.empty?
           return [:unavailable,
                   json_error(503, "consent_unavailable",
@@ -302,6 +335,10 @@ module AgentAdmit
       env["agentadmit.auth_type"] = auth_type
       env["agentadmit.consent"] = verdict
       @app.call(env)
+    end
+
+    def scope_group?
+      !@scope_group.nil? && !@scope_group.to_s.strip.empty?
     end
 
     def json_error(status, error, description)

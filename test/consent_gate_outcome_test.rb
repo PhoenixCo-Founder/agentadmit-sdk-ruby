@@ -1,0 +1,332 @@
+# frozen_string_literal: true
+
+# CallerConsent alone and in front of Middleware (1.16.0): one verify per
+# call, one outcome report per verified call, a named scope group always
+# asked for, and nothing shared with any other call.
+
+require "minitest/autorun"
+require "json"
+require "stringio"
+require_relative "../lib/agentadmit"
+
+class ConsentGateOutcomeTest < Minitest::Test
+  FakeResponse = Struct.new(:code, :headers, :body) do
+    def [](name)
+      headers[name]
+    end
+  end
+
+  SCOPE = "write:x"
+  GRANTED = { "granted" => true, "source" => "setting" }.freeze
+  DENIED = { "granted" => false, "source" => "setting" }.freeze
+
+  # The hosted service: what it answers and what it was asked.
+  class Hosted
+    attr_accessor :inline, :user, :group, :group_status, :outcome_status, :confirmation
+    attr_reader :verifies, :checks, :outcomes
+
+    def initialize
+      @inline = GRANTED
+      @user = "u1"
+      @group = GRANTED
+      @group_status = 200
+      @outcome_status = 201
+      @verifies = []
+      @checks = []
+      @outcomes = []
+    end
+
+    def request(req)
+      body = JSON.parse(req.body)
+      case req.path
+      when %r{/consent/check\z}
+        @checks << body
+        reply(@group_status, @group)
+      when %r{/audit/(.+)/outcome\z}
+        @outcomes << "#{Regexp.last_match(1)} #{body['outcome']} #{body['status_class']}"
+        reply(@outcome_status, {})
+      else
+        @verifies << body
+        answer = { "active" => true, "user_id" => @user, "connection_id" => "c1",
+                   "scopes" => [SCOPE, "other:x"], "audit_row_id" => "row-#{@verifies.length}" }
+        answer["consent"] = @inline if @inline
+        answer["action_confirmation"] = @confirmation if @confirmation
+        reply(200, answer)
+      end
+    end
+
+    def reply(status, body)
+      FakeResponse.new(status.to_s, {}, body.is_a?(String) ? body : JSON.generate(body))
+    end
+  end
+
+  def setup
+    @config = AgentAdmit::Config.new
+    @config.app_id = "app_test"
+    @config.api_key = "aa_test_key"
+    AgentAdmit.configuration = @config
+    @hosted = Hosted.new
+  end
+
+  def teardown
+    AgentAdmit.configuration = nil
+  end
+
+  def wire(middleware)
+    hosted = @hosted
+    client = AgentAdmit::IntrospectionClient.new(@config)
+    client.define_singleton_method(:build_http) { |_uri| hosted }
+    middleware.instance_variable_set(:@client, client)
+    middleware
+  end
+
+  def consent(app, **options)
+    wire(AgentAdmit::CallerConsent.new(app, **{ required_scope: SCOPE }.merge(options)))
+  end
+
+  def scope(app, **options)
+    wire(AgentAdmit::Middleware.new(app, **{ scope_for: SCOPE }.merge(options)))
+  end
+
+  def answer(status)
+    ->(_env) { [status, {}, []] }
+  end
+
+  def env(authorization = "Bearer ag_at_one", extra = {})
+    { "PATH_INFO" => "/x", "REQUEST_METHOD" => "POST", "HTTP_AUTHORIZATION" => authorization }.merge(extra)
+  end
+
+  # --- the report -----------------------------------------------------------
+
+  def test_both_middlewares_report_the_status
+    { 200 => "executed 2xx", 302 => "executed 3xx", 404 => "failed 4xx", 499 => "failed 4xx",
+      500 => "unknown 5xx", 599 => "unknown 5xx" }.each do |status, expected|
+      setup
+      assert_equal status, consent(answer(status), report_outcome: true).call(env)[0]
+      scope(answer(status), report_outcome: true).call(env)
+      assert_equal ["row-1 #{expected}", "row-2 #{expected}"], @hosted.outcomes
+    end
+  end
+
+  def test_the_option_is_off_unless_asked_for
+    consent(answer(200)).call(env)
+    assert_empty @hosted.outcomes
+  end
+
+  def test_an_exception_or_no_response_is_not_reported
+    assert_raises(RuntimeError) { consent(->(_) { raise "x" }, report_outcome: true).call(env) }
+    assert_silent do
+      assert_nil consent(->(_) {}, report_outcome: true).call(env)
+      assert_equal [200], consent(->(_) { [200] }, report_outcome: true).call(env)
+    end
+    assert_empty @hosted.outcomes
+  end
+
+  def test_a_call_without_an_audit_row_reports_nothing_and_says_nothing
+    @hosted.define_singleton_method(:reply) do |status, body|
+      super(status, body.is_a?(Hash) ? body.reject { |key, _| key == "audit_row_id" } : body)
+    end
+    assert_silent { assert_equal 200, consent(answer(200), report_outcome: true).call(env)[0] }
+    assert_empty @hosted.outcomes
+  end
+
+  def test_a_refused_call_and_a_persons_call_are_not_reported
+    @hosted.inline = DENIED
+    assert_equal 403, consent(answer(200), report_outcome: true).call(env)[0]
+    consent(scope(answer(200), report_outcome: true), report_outcome: true).call(env("Bearer session"))
+    assert_empty @hosted.outcomes
+  end
+
+  def test_a_failed_report_is_a_warning_and_changes_nothing
+    @hosted.outcome_status = 302
+    status = nil
+    _, err = capture_io { status = consent(answer(201), report_outcome: true).call(env)[0] }
+    assert_equal 201, status
+    assert_match(/Outcome report failed/, err)
+  end
+
+  # --- one verify, one report -----------------------------------------------
+
+  def test_both_middlewares_verify_and_report_once
+    [[true, true, 1], [true, false, 1], [false, true, 1], [false, false, 0]].each do |outer, inner, reports|
+      setup
+      app = scope(answer(200), report_outcome: inner)
+      # Between them the one without options, as the Railtie mounts it.
+      plain = wire(AgentAdmit::Middleware.new(app))
+      consent(plain, report_outcome: outer).call(env)
+      assert_equal 1, @hosted.verifies.length
+      assert_equal ["row-1 executed 2xx"] * reports, @hosted.outcomes
+    end
+  end
+
+  def test_the_app_reads_the_consent_gates_values_behind_both
+    seen = nil
+    app = scope(->(e) { seen = e.dup; [200, {}, []] })
+    consent(app).call(env)
+    assert_equal ["agent", "u1", SCOPE, "row-1", "external_agent", GRANTED],
+                 seen.values_at("agentadmit.auth_type", "agentadmit.user_id", "agentadmit.scope_used",
+                                "agentadmit.audit_row_id", "agentadmit.caller_class", "agentadmit.consent")
+  end
+
+  def test_the_scope_callable_reads_nothing_of_the_consent_gates_call
+    seen = nil
+    app = scope(answer(200), scope_for: ->(e) { seen = e.keys; SCOPE })
+    consent(app).call(env)
+    assert_equal ["agentadmit.consent_binding"], seen.grep(/\Aagentadmit/)
+    assert_equal 1, @hosted.verifies.length
+  end
+
+  def test_a_middleware_that_names_no_scope_goes_by_the_consent_gates_call
+    [nil, "", ->(_) {}].each do |none|
+      setup
+      consent(scope(answer(200), scope_for: none, report_outcome: true)).call(env)
+      assert_equal 1, @hosted.verifies.length
+      assert_equal ["row-1 executed 2xx"], @hosted.outcomes
+    end
+  end
+
+  def test_another_scope_is_another_call_with_its_own_report
+    app = scope(answer(200), scope_for: "other:x", report_outcome: true)
+    consent(app, report_outcome: true).call(env)
+    assert_equal [SCOPE, "other:x"], @hosted.verifies.map { |v| v["scope_used"] }
+    assert_equal ["row-2 executed 2xx", "row-1 executed 2xx"], @hosted.outcomes
+  end
+
+  def test_a_consent_gate_without_a_scope_does_not_answer_for_one
+    consent(scope(answer(200)), required_scope: nil).call(env)
+    assert_equal 2, @hosted.verifies.length
+  end
+
+  def test_a_route_with_a_summary_or_money_is_verified_by_its_own_middleware
+    [{ action_summary: "Pay Alex" }, { action_money: { "amount" => "1.00", "currency" => "USD" } }].each do |more|
+      setup
+      app = scope(answer(200), **more)
+      consent(app).call(env("Bearer ag_at_one", "rack.input" => StringIO.new("")))
+      assert_equal 2, @hosted.verifies.length
+    end
+  end
+
+  def test_nothing_else_goes_by_the_consent_gates_call
+    { "HTTP_AUTHORIZATION" => "Bearer ag_at_two", "REQUEST_METHOD" => "DELETE", "PATH_INFO" => "/y",
+      "HTTP_X_AGENTADMIT_ACTION_ATTESTATION" => "att_1" }.each do |key, value|
+      setup
+      app = scope(answer(200))
+      consent(->(e) { app.call(e.merge(key => value)) }).call(env)
+      assert_equal 2, @hosted.verifies.length, key
+    end
+  end
+
+  def test_a_call_that_is_over_answers_for_nothing
+    kept = nil
+    app = scope(answer(200))
+    consent(->(e) { kept = e.dup; [200, {}, []] }).call(env)
+    app.call(kept)
+    assert_equal 2, @hosted.verifies.length
+    assert_raises(RuntimeError) { consent(->(e) { kept = e.dup; raise "x" }).call(env) }
+    app.call(kept)
+    assert_equal 4, @hosted.verifies.length
+  end
+
+  def test_a_middleware_behind_a_middleware_still_verifies
+    scope(scope(answer(200))).call(env)
+    assert_equal 2, @hosted.verifies.length
+  end
+
+  def test_a_second_attempt_is_verified_again_and_a_confirmed_one_refused
+    [nil, { "action_session_id" => "a", "consumed" => true }].each do |confirmation|
+      setup
+      @hosted.confirmation = confirmation
+      runs = 0
+      app = scope(->(_) { runs += 1; [200, {}, []] }, report_outcome: true)
+      answers = []
+      consent(->(e) { 2.times { answers << app.call(e)[0] }; [200, {}, []] }).call(env)
+      if confirmation
+        assert_equal [[200, 500], 1, 1], [answers, runs, @hosted.verifies.length]
+        assert_equal ["row-1 executed 2xx"], @hosted.outcomes
+      else
+        assert_equal [[200, 200], 2, 2], [answers, runs, @hosted.verifies.length]
+        assert_equal ["row-1 executed 2xx", "row-2 executed 2xx"], @hosted.outcomes
+      end
+    end
+  end
+
+  # --- the scope group ------------------------------------------------------
+
+  def test_a_named_group_is_asked_for_after_an_inline_grant
+    [
+      [GRANTED, GRANTED, 200, 204, 1], [GRANTED, DENIED, 200, 403, 1],
+      [GRANTED, { "granted" => "true" }, 200, 503, 1], [GRANTED, {}, 200, 503, 1], [GRANTED, [], 200, 503, 1],
+      [GRANTED, "null", 200, 503, 1], [GRANTED, GRANTED, 302, 503, 1], [GRANTED, GRANTED, 500, 503, 1],
+      [DENIED, GRANTED, 200, 403, 0], [nil, GRANTED, 200, 204, 1], [nil, DENIED, 200, 403, 1]
+    ].each do |inline, group, group_status, status, checks|
+      setup
+      @hosted.inline = inline
+      @hosted.group = group
+      @hosted.group_status = group_status
+      name = [inline, group, group_status].inspect
+      assert_equal status, consent(answer(204), scope_group: "money").call(env)[0], name
+      assert_equal checks, @hosted.checks.length, name
+      next unless checks == 1
+
+      assert_equal({ "app_user_id" => "u1", "caller_class" => "external_agent", "scope_group" => "money" },
+                   @hosted.checks[0])
+    end
+  end
+
+  def test_without_a_group_the_inline_grant_is_enough
+    [nil, "", " "].each { |none| assert_equal 204, consent(answer(204), scope_group: none).call(env)[0] }
+    assert_empty @hosted.checks
+  end
+
+  def test_a_group_without_an_owner_is_refused
+    @hosted.user = ""
+    assert_equal 503, consent(answer(204), scope_group: "money").call(env)[0]
+    assert_empty @hosted.checks
+  end
+
+  def test_an_answer_without_a_verdict_is_no_answer_for_the_other_classes_either
+    @hosted.group = {}
+    %w[in_app_ai human_session].each do |cls|
+      gate = consent(answer(204), classify_non_agent: ->(_) { cls }, resolve_data_owner_id: ->(_) { "u1" }, gate_human: true)
+      assert_equal 503, gate.call(env("Bearer session"))[0]
+    end
+  end
+
+  # --- the credential and the class -----------------------------------------
+
+  def test_an_agent_token_is_seen_however_it_is_spaced
+    ["bearer ag_at_one", "Bearer  ag_at_one", "Bearer \t ag_at_one "].each do |authorization|
+      setup
+      seen = nil
+      app = ->(e) { seen = e["agentadmit.auth_type"]; [200, {}, []] }
+      consent(scope(app)).call(env(authorization))
+      assert_equal ["agent", 1], [seen, @hosted.verifies.length]
+      scope(app).call(env(authorization))
+      assert_equal %w[ag_at_one ag_at_one], @hosted.verifies.map { |v| v["token"] }
+    end
+  end
+
+  def test_an_unknown_class_is_a_person_and_logged_once
+    said = "human_session"
+    seen = nil
+    gate = consent(->(e) { seen = e["agentadmit.caller_class"]; [200, {}, []] },
+                   classify_non_agent: ->(_) { said }, resolve_data_owner_id: ->(_) { "u1" })
+    assert_silent do
+      %w[human_session in_app_ai].each do |known|
+        said = known
+        gate.call(env("Bearer session"))
+        assert_equal known, seen
+      end
+    end
+    _, err = capture_io do
+      ["robot", nil].each do |unknown|
+        said = unknown
+        assert_equal 200, gate.call(env("Bearer session"))[0]
+        assert_equal "human_session", seen
+      end
+    end
+    assert_equal 1, err.lines.length
+    assert_match(/classify_non_agent/, err)
+    refute_match(/robot/, err)
+  end
+end
