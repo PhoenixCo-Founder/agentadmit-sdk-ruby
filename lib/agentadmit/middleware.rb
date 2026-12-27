@@ -197,7 +197,7 @@ module AgentAdmit
           body = read_action_body(env)
           offer_body(env, body)
           scope = resolve_scope(env)
-          if consented&.answers?(env, scope)
+          if consented&.answers?(scope)
             RequestState.restore(env, call_keys)
             case RequestState.take_verified_call(env, token)
             when :pass_on then shared = true

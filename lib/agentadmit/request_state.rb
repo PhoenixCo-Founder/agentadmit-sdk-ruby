@@ -88,10 +88,9 @@ module AgentAdmit
       end
 
       # Whether a verify call for this scope (nil or empty: none declared)
-      # and the attestation on this env would ask nothing new.
-      def answers?(env, scope)
-        (nil.equal?(scope) || (String === scope && (scope.empty? || scope == @scope))) &&
-          same_attestation?(env)
+      # would ask nothing new.
+      def answers?(scope)
+        nil.equal?(scope) || (String === scope && (scope.empty? || scope == @scope))
       end
 
       def same_attestation?(env)
