@@ -1111,11 +1111,15 @@ class ActionMoneyRequestStateTest < Minitest::Test
         entered = Queue.new
         release = Queue.new
         runs = Queue.new
+        rest = []
         read = nil
         app = lambda do |env|
           first = runs.empty?
           runs << 1
-          next [200, {}, ["second"]] unless first
+          unless first
+            rest << env["rack.input"].read
+            next [200, {}, ["second"]]
+          end
 
           keys = env.select { |key, _| key.start_with?("agentadmit.") }
           head = env["rack.input"].read(5)
@@ -1159,6 +1163,11 @@ class ActionMoneyRequestStateTest < Minitest::Test
         name = [shape, answer["error"], copied_late].inspect
         assert_equal ["first"], outer.call(env_for(body: payload))[2], name
         assert_equal [true, "row_1", payload], read, name
+        # The app of a second attempt read a body too: the whole one behind a
+        # configured middleware, otherwise from where the first reader stood.
+        next if rest.empty?
+
+        assert_equal(shape == :configured ? payload : payload[5..], rest.first, name)
       end
     end
   end
@@ -1177,12 +1186,37 @@ class ActionMoneyRequestStateTest < Minitest::Test
     assert_equal 200, outer.call(env_for)[0]
   end
 
-  def test_a_copy_for_another_fiber_reads_from_the_same_place_on_its_own
-    env = env_for(body: "abcdef")
-    env["rack.input"].read(2)
-    copy = AgentAdmit::RequestState.copy_for_another_fiber(env)
-    assert_equal "cdef", copy["rack.input"].read
-    assert_equal "cdef", env["rack.input"].read
+  def test_every_pass_reads_a_body_in_memory_from_the_same_place_on_its_own
+    [true, false].each do |agent|
+      env = env_for(body: "abcd\u00e9")
+      env["rack.input"] = shared = StringIO.new("abcd\u00e9".dup, "r")
+      shared.set_encoding(Encoding::BINARY)
+      shared.read(2)
+      AgentAdmit::RequestState.on_own_env(env, agent: agent) do |own|
+        assert_same env, own
+        text = own["rack.input"].read
+        assert_equal "cd\u00e9".b, text
+        assert_equal Encoding::BINARY, text.encoding
+      end
+      assert_equal 2, shared.pos
+    end
+  end
+
+  def test_an_action_money_error_the_callable_raises_itself_is_kept_for_the_app
+    raised = nil
+    option = lambda { |_env|
+      begin
+        AgentAdmit::ActionMoney.new(amount: 5, currency: "USD")
+      rescue StandardError => e
+        raised = e
+        raise
+      end
+    }
+    middleware = AgentAdmit::Middleware.new(->(_env) { flunk }, scope_for: "write:payments", action_money: option)
+    env = env_for(body: "{}")
+    assert_equal 500, middleware.call(env)[0]
+    assert_kind_of AgentAdmit::ActionMoneyOptionError, raised
+    assert_same raised, env["agentadmit.action_money_error"]
   end
 
   # The app of a passed-on call sends a request of its own through the stack
@@ -1202,6 +1236,17 @@ class ActionMoneyRequestStateTest < Minitest::Test
     })
     assert_equal 200, outer.call(env_for)[0]
     assert_equal 1, runs
+  end
+
+  # A request without a token that ends does not end another fiber's use.
+  def test_an_env_stays_with_the_agent_call_when_a_pass_without_a_token_ends
+    env = env_for
+    state = AgentAdmit::RequestState
+    agent_call = Fiber.new { state.on_own_env(env, agent: true) { Fiber.yield } }
+    state.on_own_env(env, agent: false) { agent_call.resume }
+    state.on_own_env(env, agent: true) { |own| refute_same env, own }
+    agent_call.resume
+    state.on_own_env(env, agent: true) { |own| assert_same env, own }
   end
 
   # A person's request is handled on the env it came with, on any fiber.

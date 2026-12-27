@@ -124,6 +124,11 @@ module AgentAdmit
     # a copy, so whatever it clears or publishes, the app of the call that is
     # still running keeps reading its own results.
     #
+    # An env that is not in use gets a reader of its own over a body held in
+    # memory, at the same place: a layer that copied the env (`env.dup`)
+    # copied only the reference, and the app of the call it was copied from
+    # may be in the middle of that body.
+    #
     # @param agent [Boolean] whether this pass carries an agent token; one
     #   without never makes the env its own
     #
@@ -132,25 +137,25 @@ module AgentAdmit
       owner = ENVS_LOCK.synchronize do
         ENVS_IN_USE[env].tap { |current| ENVS_IN_USE[env] = fiber if current.nil? && agent }
       end
-      return on_own_env(copy_for_another_fiber(env), agent: agent, &pass) if owner && !owner.equal?(fiber)
-      return yield(env) if owner || !agent
+      return on_own_env(env.dup, agent: agent, &pass) if owner && !owner.equal?(fiber)
+      return yield(env) if owner
 
       begin
+        take_own_reader(env)
         yield env
       ensure
-        ENVS_LOCK.synchronize { ENVS_IN_USE.delete(env) }
+        ENVS_LOCK.synchronize { ENVS_IN_USE.delete(env) } if agent
       end
     end
 
-    # The copy gets a reader of its own over a body held in memory: the app
-    # of the running call may be in the middle of the other one.
-    def copy_for_another_fiber(env)
-      copy = env.dup
+    def take_own_reader(env)
       input = env["rack.input"]
-      if input.instance_of?(StringIO)
-        copy["rack.input"] = StringIO.new(input.string, "r").tap { |own| own.pos = input.pos }
-      end
-      copy
+      return unless input.instance_of?(StringIO) && input.string
+
+      own = StringIO.new(input.string, "r")
+      own.set_encoding(input.external_encoding)
+      own.pos = input.pos
+      env["rack.input"] = own
     end
 
     ##

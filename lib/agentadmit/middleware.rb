@@ -336,12 +336,12 @@ module AgentAdmit
       begin
         value = @action_money
         value = value.call(env) if value.respond_to?(:call)
-        ActionMoney.from(value)
-      rescue ActionMoneyOptionError, SignalException, SystemExit, NoMemoryError
+      rescue SignalException, SystemExit, NoMemoryError
         raise
       rescue Exception => e # rubocop:disable Lint/RescueException
         raise ActionMoneyOptionError.new(:raised, app_error: e), cause: nil
       end
+      ActionMoney.from(value)
     end
 
     ##
@@ -368,7 +368,7 @@ module AgentAdmit
       bytes = String.new(encoding: Encoding::BINARY)
       if input.respond_to?(:read)
         begin
-          input = from_the_start(input, declared)
+          rewind_input(input, declared)
           # Not Kernel#loop: it ends quietly on a StopIteration the stream
           # raises, and the bytes so far would pass for the whole body.
           while true # rubocop:disable Style/InfiniteLoop
@@ -416,22 +416,14 @@ module AgentAdmit
       bytes.freeze
     end
 
-    # The body at its start. One held in memory gets a reader of its own: a
-    # layer that copied the env while the app of an earlier attempt is
-    # reading shares that app's stream, which must stay where it is. Any
-    # other stream is rewound. A stream that has the method and cannot seek
+    # To the start of the body. A stream that has the method and cannot seek
     # (a pipe) is read from where it is when the request declares a length:
     # one that an earlier reader took bytes from then comes up short and is
     # refused. Without a length that cannot be told, so the error stands.
-    def from_the_start(input, declared)
-      return StringIO.new(input.string, "r") if input.instance_of?(StringIO)
-
-      begin
-        input.rewind if input.respond_to?(:rewind)
-      rescue Errno::ESPIPE
-        raise if declared.nil?
-      end
-      input
+    def rewind_input(input, declared)
+      input.rewind if input.respond_to?(:rewind)
+    rescue Errno::ESPIPE
+      raise if declared.nil?
     end
 
     # CONTENT_LENGTH as an Integer, or nil when the request gives none.
