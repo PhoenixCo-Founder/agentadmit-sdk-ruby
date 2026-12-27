@@ -4,6 +4,7 @@
 # call, one outcome report per verified call, a named scope group always
 # asked for, and nothing shared with any other call.
 
+require "timeout"
 require "minitest/autorun"
 require "json"
 require "stringio"
@@ -280,6 +281,23 @@ class ConsentGateOutcomeTest < Minitest::Test
     end
   end
 
+  # Two attempts at once, the first held at `entered << true; release.pop`.
+  # Yields the entry signal, the release and the stack's outer middleware.
+  def hedged(stack, outer:, entered:, release:)
+    slow = nil
+    hedging = lambda do |e|
+      slow = Thread.new { stack.call(e) }
+      Timeout.timeout(5) { entered.pop }
+      stack.call(e)
+    end
+    answer = consent(hedging, report_outcome: outer).call(env)[0]
+    release << true
+    [answer, Timeout.timeout(5) { slow.value }[0]]
+  ensure
+    release << true
+    slow&.join(5)
+  end
+
   def test_an_attempt_that_ends_after_the_gate_reports_its_own_answer
     [[true, false], [false, true], [true, true]].each do |outer, inner|
       @hosted.outcomes.clear
@@ -295,16 +313,53 @@ class ConsentGateOutcomeTest < Minitest::Test
         [503, {}, []]
       end
       stack = scope(app, report_outcome: inner)
-      slow = nil
-      hedging = lambda do |e|
-        slow = Thread.new { stack.call(e) }
-        entered.pop
-        stack.call(e)
-      end
-      assert_equal 200, consent(hedging, report_outcome: outer).call(env)[0]
-      release << true
-      assert_equal 503, slow.value[0]
+      assert_equal [200, 503], hedged(stack, outer: outer, entered: entered, release: release)
       assert_equal ["row-1 unknown 5xx"], @hosted.outcomes.grep(/row-1/), [outer, inner].inspect
+    end
+  end
+
+  # The same, held between taking the call and running the app for it.
+  def test_an_attempt_held_right_after_it_took_the_call_is_its_only_reporter
+    state = AgentAdmit::RequestState
+    take = state.method(:take_verified_call)
+    [->(app) { scope(app, report_outcome: true) }, ->(app) { scope(app) },
+     ->(app) { wire(AgentAdmit::Middleware.new(app)) }].each do |inner|
+      @hosted.outcomes.clear
+      @hosted.verifies.clear
+      entered = Queue.new
+      release = Queue.new
+      slow = nil
+      app = ->(_) { [Thread.current.equal?(slow) ? 503 : 200, {}, []] }
+      state.define_singleton_method(:take_verified_call) do |*args, **options|
+        taken = take.call(*args, **options)
+        if slow.nil?
+          slow = Thread.current
+          entered << true
+          release.pop
+        end
+        taken
+      end
+      begin
+        assert_equal [200, 503], hedged(inner.call(app), outer: true, entered: entered, release: release)
+      ensure
+        state.define_singleton_method(:take_verified_call, take)
+      end
+      assert_equal ["row-1 unknown 5xx"], @hosted.outcomes.grep(/row-1/)
+    end
+  end
+
+  # An attempt that comes to take the call when the run that decides its
+  # report is over: the call is not good for a second one.
+  def test_a_call_whose_report_is_decided_is_not_taken
+    state = AgentAdmit::RequestState
+    [[false, :verify], [true, :refuse]].each do |confirmed, expected|
+      e = env
+      verify = state::ConsentedVerify.new(e, scope: SCOPE, audit_row_id: "row-1")
+      place = verify.enter(report: true)
+      record = state::VerifiedCall.new(e, "ag_at_x", confirmed: confirmed, consented: verify)
+      assert verify.reports?(place)
+      assert_equal [expected], record.take(e, "ag_at_x", report: true)
+      assert_nil verify.enter(report: true)
     end
   end
 

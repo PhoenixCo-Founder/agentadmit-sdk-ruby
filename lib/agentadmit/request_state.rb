@@ -87,6 +87,7 @@ module AgentAdmit
         @lock = Mutex.new
         @report = false
         @entered = 0
+        @settled = false
       end
 
       # Whether a verify call for this scope (nil or empty: none declared)
@@ -104,10 +105,13 @@ module AgentAdmit
       # are nested, so the last to start is the innermost, and what every one
       # of them wants is known by then.
       #
-      # @return [Integer] its place, for {#reports?}
+      # @return [Integer, nil] its place, for {#reports?}; nil once the run
+      #   that decides the report is over: this call answers for no other
       #
       def enter(report:)
         @lock.synchronize do
+          next if @settled
+
           @report ||= report
           @entered += 1
         end
@@ -118,7 +122,12 @@ module AgentAdmit
       # may have run the app again, on a call with an audit row of its own,
       # and may be done before this one is.
       def reports?(place)
-        @lock.synchronize { @report && place == @entered }
+        @lock.synchronize do
+          next false unless place == @entered
+
+          @settled = true
+          @report
+        end
       end
     end
 
@@ -144,18 +153,28 @@ module AgentAdmit
       end
 
       ##
-      # @return [Symbol] :pass_on the first time the call is dispatched; after
-      #   that :refuse when the call spent a confirmation (one
+      # Taking the call and becoming the one that reports it are one step: a
+      # middleware further out that is done in between would report the call
+      # too, by the answer of another run.
+      #
+      # @param report [Boolean] whether the {Middleware} wants the call reported
+      # @return [Array] :pass_on and its place ({ConsentedVerify#enter}; nil
+      #   without a consented call) the first time the call is dispatched;
+      #   after that :refuse when the call spent a confirmation (one
       #   confirmation, one run of the app) and :verify when it did not;
       #   :verify for any other call
       #
-      def take(env, token)
-        return :verify unless same_call?(env, token)
+      def take(env, token, report:)
+        return [:verify] unless same_call?(env, token)
 
-        first = @lock.synchronize { !@taken && (@taken = true) }
-        return :pass_on if first
-
-        @confirmed ? :refuse : :verify
+        @lock.synchronize do
+          unless @taken
+            @taken = true
+            place = @consented&.enter(report: report)
+            return [:pass_on, place] if place || @consented.nil?
+          end
+        end
+        [@confirmed ? :refuse : :verify]
       end
 
       def same_call?(env, token)
@@ -268,11 +287,11 @@ module AgentAdmit
       env.delete(key) if env[key].equal?(record)
     end
 
-    # What a {Middleware} mounted without options does with this call: see
-    # {VerifiedCall#take}.
-    def take_verified_call(env, token)
+    # What a {Middleware} that would ask nothing new does with this call, and
+    # its place: see {VerifiedCall#take}.
+    def take_verified_call(env, token, report:)
       record = current_call(env)
-      record.instance_of?(VerifiedCall) ? record.take(env, token) : :verify
+      record.instance_of?(VerifiedCall) ? record.take(env, token, report: report) : [:verify]
     end
 
     # The {ConsentedVerify} of the CallerConsent that is handling this very

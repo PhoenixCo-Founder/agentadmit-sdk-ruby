@@ -176,9 +176,11 @@ module AgentAdmit
         # Mounted without options, inside an AgentAdmit middleware that
         # verified this very call: nothing to add, nothing to clear.
         if plain?
-          case RequestState.take_verified_call(env, token)
+          consented = RequestState.consented_verify(env, token)
+          taken, place = RequestState.take_verified_call(env, token, report: @report_outcome)
+          case taken
           when :pass_on
-            return go_by(RequestState.consented_verify(env, token), env, token)
+            return go_by(consented, place, env, token)
           when :refuse
             return refuse_second_run(env)
           end
@@ -199,7 +201,8 @@ module AgentAdmit
           scope = resolve_scope(env)
           if consented&.answers?(scope)
             RequestState.restore(env, call_keys)
-            case RequestState.take_verified_call(env, token)
+            taken, place = RequestState.take_verified_call(env, token, report: @report_outcome)
+            case taken
             when :pass_on then shared = true
             when :refuse  then return refuse_second_run(env)
             # Called again by a layer in between: verified anew.
@@ -281,7 +284,7 @@ module AgentAdmit
       end
 
       # Outside the rescues above: what the app raises is the app's own.
-      return go_by(consented, env, token) if shared
+      return go_by(consented, place, env, token) if shared
 
       confirmed = !result.action_confirmation.nil?
       response = RequestState.during_verified_call(env, token, confirmed: confirmed) { @app.call(env) }
@@ -291,8 +294,7 @@ module AgentAdmit
 
     # Pass on a call verified further out. One that CallerConsent verified is
     # reported by the innermost middleware that goes by it.
-    def go_by(consented, env, token)
-      place = consented&.enter(report: @report_outcome)
+    def go_by(consented, place, env, token)
       response = RequestState.during_passed_call(env, token) { @app.call(env) }
       RequestState.report_response(@client, consented.audit_row_id, response) if consented&.reports?(place)
       response
@@ -398,7 +400,10 @@ module AgentAdmit
 
       input = env["rack.input"]
       bytes = String.new(encoding: Encoding::BINARY)
-      if input.respond_to?(:read)
+      unless nil.equal?(input)
+        # A body object that cannot be read is not an empty body.
+        raise RequestBodyError.unreadable(money: money_route) unless input.respond_to?(:read)
+
         begin
           rewind_input(input, declared)
           # Not Kernel#loop: it ends quietly on a StopIteration the stream

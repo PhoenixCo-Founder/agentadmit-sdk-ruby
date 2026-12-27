@@ -737,6 +737,22 @@ class ActionMoneyMiddlewareTest < Minitest::Test
     end
   end
 
+  def test_a_body_object_without_read_is_unreadable_and_no_body_is_none
+    [[{ action_money: money_option }, 500], [{ action_summary: "Pay" }, 400]].each do |option, refused|
+      requests = []
+      middleware, seen = build(ok, requests, scope_for: "write:payments", **option)
+      assert_equal refused, middleware.call(env_for(input: Object.new, length: nil))[0]
+      assert_empty requests
+      assert_empty seen
+    end
+    requests = []
+    middleware, = build(ok, requests, scope_for: "write:payments", action_summary: "Pay")
+    bare = env_for(input: Object.new, length: nil)
+    bare["rack.input"] = nil
+    assert_equal 200, middleware.call(bare)[0]
+    assert_equal 1, requests.length
+  end
+
   def test_a_reader_cannot_alter_the_bytes_for_the_next_one
     requests = []
     tamper = lambda do |env|
@@ -1301,11 +1317,11 @@ class ActionMoneyRequestStateTest < Minitest::Test
     state = AgentAdmit::RequestState
     env = env_for
     state.during_verified_call(env, TOKEN, confirmed: false) do
-      assert_equal :pass_on, state.take_verified_call(env, TOKEN)
+      assert_equal :pass_on, state.take_verified_call(env, TOKEN, report: false).first
       state.during_passed_call(env, TOKEN) do
         state.during_verified_call(env, TOKEN, confirmed: true) do
-          assert_equal :pass_on, state.take_verified_call(env, TOKEN)
-          assert_equal :refuse, state.take_verified_call(env, TOKEN)
+          assert_equal :pass_on, state.take_verified_call(env, TOKEN, report: false).first
+          assert_equal :refuse, state.take_verified_call(env, TOKEN, report: false).first
         end
       end
     end
@@ -1404,17 +1420,17 @@ class ActionMoneyRequestStateTest < Minitest::Test
     assert_raises(RuntimeError) { raising.call(env) }
     refute env.key?("agentadmit.verified_call")
     state = AgentAdmit::RequestState
-    assert_equal :verify, state.take_verified_call(kept, TOKEN)
+    assert_equal :verify, state.take_verified_call(kept, TOKEN, report: false).first
 
     state.during_verified_call(env, TOKEN, confirmed: true) do
-      assert_equal :verify, state.take_verified_call(env, "ag_at_other"), "another token"
+      assert_equal :verify, state.take_verified_call(env, "ag_at_other", report: false).first, "another token"
       path << "/other"
-      assert_equal :verify, state.take_verified_call(env, TOKEN), "the path was changed in place"
+      assert_equal :verify, state.take_verified_call(env, TOKEN, report: false).first, "the path was changed in place"
       path.replace("/api/payments")
       method.replace("DELETE")
-      assert_equal :verify, state.take_verified_call(env, TOKEN), "the method was changed in place"
+      assert_equal :verify, state.take_verified_call(env, TOKEN, report: false).first, "the method was changed in place"
       method.replace("POST")
-      assert_equal :pass_on, state.take_verified_call(env, TOKEN)
+      assert_equal :pass_on, state.take_verified_call(env, TOKEN, report: false).first
     end
   end
 
