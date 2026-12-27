@@ -289,13 +289,13 @@ module AgentAdmit
       response
     end
 
-    # Pass on a call verified further out. When CallerConsent verified it,
-    # CallerConsent reports it, by the answer seen here.
+    # Pass on a call verified further out. One that CallerConsent verified is
+    # reported by the innermost middleware that goes by it.
     def go_by(consented, env, token)
-      response = nil
+      place = consented&.enter(report: @report_outcome)
       response = RequestState.during_passed_call(env, token) { @app.call(env) }
-    ensure
-      consented&.settle(response, report: @report_outcome)
+      RequestState.report_response(@client, consented.audit_row_id, response) if consented&.reports?(place)
+      response
     end
 
     def refuse_second_run(env)

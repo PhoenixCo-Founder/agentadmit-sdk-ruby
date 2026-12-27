@@ -255,7 +255,7 @@ class ConsentGateOutcomeTest < Minitest::Test
         assert_equal ["row-1 executed 2xx"], @hosted.outcomes
       else
         assert_equal [[200, 200], 2, 2], [answers, runs, @hosted.verifies.length]
-        assert_equal ["row-2 executed 2xx", "row-1 executed 2xx"], @hosted.outcomes
+        assert_equal ["row-1 executed 2xx", "row-2 executed 2xx"], @hosted.outcomes
       end
     end
   end
@@ -276,7 +276,35 @@ class ConsentGateOutcomeTest < Minitest::Test
     in_front_of(->(e) { first = app.call(e); first[0] == 503 ? app.call(e) : first }) do |stack|
       said = [503, 200]
       assert_equal 200, stack.call(env)[0]
-      assert_equal ["row-2 executed 2xx", "row-1 unknown 5xx"], @hosted.outcomes
+      assert_equal ["row-1 unknown 5xx", "row-2 executed 2xx"], @hosted.outcomes
+    end
+  end
+
+  def test_an_attempt_that_ends_after_the_gate_reports_its_own_answer
+    [[true, false], [false, true], [true, true]].each do |outer, inner|
+      @hosted.outcomes.clear
+      @hosted.verifies.clear
+      entered = Queue.new
+      release = Queue.new
+      runs = 0
+      app = lambda do |_|
+        next [200, {}, []] if (runs += 1) > 1
+
+        entered << true
+        release.pop
+        [503, {}, []]
+      end
+      stack = scope(app, report_outcome: inner)
+      slow = nil
+      hedging = lambda do |e|
+        slow = Thread.new { stack.call(e) }
+        entered.pop
+        stack.call(e)
+      end
+      assert_equal 200, consent(hedging, report_outcome: outer).call(env)[0]
+      release << true
+      assert_equal 503, slow.value[0]
+      assert_equal ["row-1 unknown 5xx"], @hosted.outcomes.grep(/row-1/), [outer, inner].inspect
     end
   end
 

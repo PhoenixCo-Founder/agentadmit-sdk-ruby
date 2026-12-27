@@ -262,20 +262,15 @@ module AgentAdmit
 
       consented = RequestState::ConsentedVerify.new(env, scope: @required_scope,
                                                          audit_row_id: result.audit_row_id)
-      response = nil
-      begin
-        response = RequestState.during_consent(env, token) do
-          confirmed = !result.action_confirmation.nil?
-          RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
-            @app.call(env)
-          end
+      place = consented.enter(report: @report_outcome)
+      response = RequestState.during_consent(env, token) do
+        confirmed = !result.action_confirmation.nil?
+        RequestState.during_verified_call(env, token, confirmed: confirmed, consented: consented) do
+          @app.call(env)
         end
-      ensure
-        # By the answer of the run this call was verified for, whatever a
-        # layer in between made of it (a second attempt has a row of its own).
-        consented.settle(response, report: @report_outcome)
-        RequestState.report_response(@client, consented.audit_row_id, consented.answer) if consented.report?
       end
+      RequestState.report_response(@client, result.audit_row_id, response) if consented.reports?(place)
+      response
     end
 
     ##

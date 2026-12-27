@@ -75,18 +75,18 @@ module AgentAdmit
     # every record of that call: a {Middleware} further in that would ask
     # nothing new goes by it. The audit row has one report,
     # when any of them asks for one, by the answer of the run of the app this
-    # call was verified for ({#settle}).
+    # call was verified for ({#reports?}).
     #
     class ConsentedVerify
-      attr_reader :audit_row_id, :answer
+      attr_reader :audit_row_id
 
       def initialize(env, scope:, audit_row_id:)
         @scope = scope
         @attestation = IntrospectionClient.action_attestation_from_env(env)
         @audit_row_id = audit_row_id
         @lock = Mutex.new
-        @settled = false
         @report = false
+        @entered = 0
       end
 
       # Whether a verify call for this scope (nil or empty: none declared)
@@ -100,22 +100,25 @@ module AgentAdmit
       end
 
       ##
-      # A middleware that went by this call is done, with the app's response
-      # or, when the app raised, with nil. The first to say so, the innermost,
-      # saw that very run: a layer further out may have run the app again, on
-      # a call with an audit row of its own.
+      # A middleware starts its run of the app for this call. Runs of one call
+      # are nested, so the last to start is the innermost, and what every one
+      # of them wants is known by then.
       #
-      def settle(response, report:)
+      # @return [Integer] its place, for {#reports?}
+      #
+      def enter(report:)
         @lock.synchronize do
           @report ||= report
-          # A copy: a layer further out may write another status into it.
-          @answer = response.dup unless @settled
-          @settled = true
+          @entered += 1
         end
       end
 
-      def report?
-        @report
+      # Whether the middleware at this place, whose run is over, reports the
+      # call: the innermost does, by the answer it got. A layer further out
+      # may have run the app again, on a call with an audit row of its own,
+      # and may be done before this one is.
+      def reports?(place)
+        @lock.synchronize { @report && place == @entered }
       end
     end
 
