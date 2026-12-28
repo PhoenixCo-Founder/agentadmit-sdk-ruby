@@ -119,7 +119,7 @@ class OutcomeReportingTest < Minitest::Test
 
   def test_an_answer_that_is_no_receipt_is_a_failed_report
     ["", "<html>", '{"outcome_row_id":"o', "null", "[]", '"x"', "{}", '{"error":"not stored"}', '{"outcome_row_id":"o1"}',
-     '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome_row_id":" \u00a0","outcome":"executed"}', '{"outcome":"executed"}',
+     '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome_row_id":" \u00a0","outcome":"executed"}', '{"outcome_row_id":"\u0000 ","outcome":"executed"}', '{"outcome":"executed"}',
      '{"outcome_row_id":"o1","outcome":"failed"}'].each do |body|
       requests = []
       client = client_with_responses(FakeResponse.new("201", {}, body), requests: requests)

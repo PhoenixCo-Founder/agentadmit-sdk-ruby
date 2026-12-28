@@ -697,8 +697,10 @@ the reporting one's row is reported by the status of that refusal: `failed` for 
 403, `unknown` for a 502 or 503. On a route where two
 middlewares verify for themselves, turn the option on at the last one only. When
 a layer between the two calls the app again, the inner middleware verifies each
-further attempt itself and reports it only when it has the option on too; a
-further attempt of a call that spent a confirmation is refused with 500.
+further attempt itself and reports it only when it has the option on too. When
+the two shared one verify call that spent a confirmation, a further attempt is
+refused with 500; a middleware that verified for itself verifies again, and the
+hosted service decides.
 
 **Report by hand** with the audit row id of the verified call:
 

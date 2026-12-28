@@ -202,8 +202,13 @@ class ConsentGateOutcomeTest < Minitest::Test
   end
 
   def test_a_503_behind_the_reporting_gate_is_unknown
-    down = ->(_env) { [503, {}, []] }
-    assert_equal 503, consent(down, report_outcome: true).call(env)[0]
+    # The second verify, for another scope, names no verdict: nothing runs on it.
+    ran = false
+    inner = scope(->(_) { ran = true; [200, {}, []] }, scope_for: "other:x", report_outcome: true)
+    blind = ->(e) { @hosted.inline = nil; inner.call(e) }
+    assert_equal 503, consent(blind, report_outcome: true).call(env)[0]
+    assert_equal [SCOPE, "other:x"], @hosted.verifies.map { |v| v["scope_used"] }
+    refute ran
     assert_equal ["row-1 unknown 5xx"], @hosted.outcomes
   end
 
