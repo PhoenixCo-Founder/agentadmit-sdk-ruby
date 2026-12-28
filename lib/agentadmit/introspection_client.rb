@@ -685,7 +685,7 @@ module AgentAdmit
       end
       row = receipt["outcome_row_id"] if receipt.is_a?(Hash)
       # The hosted service names the row it stored and repeats the outcome.
-      unless row.is_a?(String) && !row.empty? && receipt["outcome"] == outcome
+      unless row.is_a?(String) && !row.strip.empty? && receipt["outcome"] == outcome
         raise IntrospectionError,
               "Outcome report returned #{response.code} with an unreadable receipt; it may have been stored"
       end

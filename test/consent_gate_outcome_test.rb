@@ -23,7 +23,7 @@ class ConsentGateOutcomeTest < Minitest::Test
 
   # The hosted service: what it answers and what it was asked.
   class Hosted
-    attr_accessor :inline, :user, :group, :group_status, :outcome_status, :confirmation
+    attr_accessor :inline, :refuse, :user, :group, :group_status, :outcome_status, :confirmation
     attr_reader :verifies, :checks, :outcomes
 
     def initialize
@@ -51,6 +51,7 @@ class ConsentGateOutcomeTest < Minitest::Test
         answer = { "active" => true, "user_id" => @user, "connection_id" => "c1",
                    "scopes" => [SCOPE, "other:x"], "audit_row_id" => "row-#{@verifies.length}" }
         answer["consent"] = @inline if @inline
+        answer["error"] = "insufficient_scope" if @refuse && body["scope_used"] == @refuse
         answer["action_confirmation"] = @confirmation if @confirmation
         reply(200, answer)
       end
@@ -191,6 +192,13 @@ class ConsentGateOutcomeTest < Minitest::Test
     consent(app, report_outcome: true).call(env)
     assert_equal [SCOPE, "other:x"], @hosted.verifies.map { |v| v["scope_used"] }
     assert_equal ["row-2 executed 2xx", "row-1 executed 2xx"], @hosted.outcomes
+  end
+
+  def test_a_refusal_behind_the_reporting_gate_is_its_failed_call
+    refusing = scope(answer(200), scope_for: "delete:x", report_outcome: true)
+    @hosted.refuse = "delete:x"
+    assert_equal 403, consent(refusing, report_outcome: true).call(env)[0]
+    assert_equal ["row-1 failed 4xx"], @hosted.outcomes
   end
 
   def test_a_consent_gate_without_a_scope_does_not_answer_for_one

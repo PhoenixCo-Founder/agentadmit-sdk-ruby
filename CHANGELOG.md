@@ -2,7 +2,7 @@
 
 Versions before 1.16.0 are listed under the repository's tags and releases.
 
-## Unreleased (1.16.0)
+## 1.16.0 (2026-12)
 
 ### Added
 
@@ -22,7 +22,7 @@ Versions before 1.16.0 are listed under the repository's tags and releases.
 - `classify_non_agent` returning an unknown value is still treated as a person, now with one log line that does not print the value.
 - Each middleware removes the `agentadmit.*` keys an earlier one left on the env.
 - A hosted refusal of an action field is answered with 500 (before: 502).
-- README: the first example uses the consent gate.
+- README: every example of a route that serves a user's data uses the consent gate; the payment example has one route-local stack.
 
 ### Fixed
 
