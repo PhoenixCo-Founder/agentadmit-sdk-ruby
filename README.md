@@ -33,21 +33,52 @@ AgentAdmit.configure do |config|
 end
 ```
 
-Add scope enforcement to any controller:
+Put the consent gate on every action an agent may call:
 
 ```ruby
-class OrdersController < ApplicationController
-  before_action -> { require_scope_if_agent!('read:orders') }
+# config/application.rb, inside your Application class
+# Off, so that an agent's call is verified once: each successful verify counts
+# toward the daily limit on calls the user set. An action without CallerConsent
+# then no longer recognizes an agent's token, so guard every agent action with it.
+config.middleware.delete AgentAdmit::Middleware
 
+# app/controllers/orders_controller.rb
+class OrdersController < ApplicationController
+  # Agents: the data owner's consent for external agents, then the scope.
+  # People: passed through, so your own sign-in check decides.
+  use AgentAdmit::CallerConsent, required_scope: "read:orders", only: :index
+
+  # An action that changes something: also report how an agent's call ended.
+  use AgentAdmit::CallerConsent, required_scope: "create:orders",
+                                 report_outcome: true, only: :create
+
+  # A sign-in filter (before_action) must let agents through to these actions.
   def index
-    render json: current_user.orders
+    return head :unauthorized unless owner_id
+
+    render json: { orders: Order.where(user_id: owner_id) }
+  end
+
+  def create
+    return head :unauthorized unless owner_id
+
+    render json: Order.create!(user_id: owner_id, item: params.require(:item)), status: :created
+  end
+
+  private
+
+  # Whose records: the user in the agent's token, or your own signed-in user.
+  def owner_id
+    agent = request.env["agentadmit.auth_type"] == "agent"
+    agent ? request.env["agentadmit.user_id"] : current_user&.id
   end
 end
 ```
 
-The `require_scope_if_agent!` method is available in all controllers automatically
-when you use Rails -- the Railtie includes `AgentAdmit::ScopeEnforcement` into
-`ActionController::Base` on load.
+- `AgentAdmit::CallerConsent` is the gate for an action an agent may call. `require_scope!` and `require_scope_if_agent!`, which the Railtie adds to every controller, check the scope only: they do not read whether the data owner allows external agents, so do not use one of them alone on an action that serves a user's data. The gate does not sign people in; your controller does.
+- The Railtie mounts one `AgentAdmit::Middleware` for the whole app. It runs in front of a gate in a controller, so with both an agent's call is verified and counted twice; the `delete` line takes it out. In a plain Rack app nothing is mounted by itself.
+- Rails' forgery protection refuses a POST without its token, an agent's included. Skip it only for a request the gate has verified, where `request.env["agentadmit.auth_type"] == "agent"`, and keep it for people.
+- `report_outcome` on the gate is new in 1.16.0 (see [Outcome reporting](#outcome-reporting)).
 
 Your app now supports AI agent connections with:
 - Scoped access control (you define the scopes)
@@ -64,7 +95,7 @@ Your app now supports AI agent connections with:
 4. Agent exchanges the token for scoped API access
 5. User revokes anytime
 
-The token goes to the human, not the agent. No automated delivery = no prompt injection surface.
+The token is shown to the user, who gives it to the agent. It does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it.
 
 ## Important
 
@@ -78,7 +109,7 @@ The token goes to the human, not the agent. No automated delivery = no prompt in
 
 AgentAdmit can host per-user consent switches for three independent caller classes: `human_session`, `in_app_ai`, and `external_agent`. No class's setting implies another's.
 
-**External agents:** the verify result already carries the verdict. The hosted service deliberately omits the verdict when its consent store is unreadable (degraded mode), so an absent verdict is *unresolved*, never a grant — `consent_granted?` fails closed on it. Resolve an absent or malformed verdict through the ledger:
+**External agents:** the verify result already carries the verdict. The hosted service leaves it out when it could not read the consent state, so an absent verdict is unresolved, never a grant, and `consent_granted?` is false for it. Settle an absent or malformed verdict through the ledger:
 
 ```ruby
 client = AgentAdmit::IntrospectionClient.new
@@ -94,7 +125,7 @@ unless consent["granted"] == true
 end
 ```
 
-The `AgentAdmit::CallerConsent` middleware does all of this for you: it evaluates the consent verdict **before** the scope check (a caller whose class the owner denied learns nothing about scope state) and resolves an absent verdict through the Consent Ledger, fail-closed.
+The `AgentAdmit::CallerConsent` middleware does all of this for you.
 
 **Human sessions and in-app AI** never hold AgentAdmit tokens, so ask directly:
 
@@ -121,7 +152,15 @@ use AgentAdmit::CallerConsent,
 # standard agent env variables on the external-agent path.
 ```
 
-External agents are checked via hosted introspection (consent verdict plus scope); in-app AI via the Consent Ledger (fail closed); the human path defers to your own permission model unless `gate_human: true`. It is a consent gate, not an authenticator, so mount it after your own authentication.
+In-app AI goes through the Consent Ledger and is refused when that gives no clear answer; the human path defers to your own permission model unless `gate_human: true`. For an agent the data owner is the user in its token (`env["agentadmit.user_id"]`), not the id in the address: check in your app that the two agree. It is a consent gate, not an authenticator, so mount it after your own authentication.
+
+What the gate does with an agent's call:
+
+- **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
+- **One verify call.** Since 1.16.0, an `AgentAdmit::Middleware` behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it names another scope, or when it has a summary or money of its own. Each successful verify counts toward the daily limit on calls the user set.
+- **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `scope_group:` set, since 1.16.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
+- **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
+- **Your own classifier.** `classify_non_agent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 1.16.0 warned about once, without the value.
 
 ### Presence verification
 
@@ -194,7 +233,7 @@ block.
 
 ### Confirm each time: amount, currency and payee
 
-When a confirm-each-time call moves money, give the middleware the amount, its currency and the payee with an `action_money` option, next to the summary. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `nil` for a call that is not a payment, and no money fields are sent for it.
+Since 1.16.0. When a confirm-each-time call moves money, give the middleware the amount, its currency and the payee with an `action_money` option, next to the summary. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `nil` for a call that is not a payment, and no money fields are sent for it.
 
 ```ruby
 # app/lib/confirm_hooks.rb
@@ -253,16 +292,17 @@ Keep the `declared: true` and `money: true` lines in the controllers. The middle
 The lambdas name `ConfirmHooks` inside their bodies, so the constant is looked up on each call and Rails code reloading in development gives them the current module. A lambda that captured the module in a variable at boot would keep calling the old one.
 
 - Each value is a String in one accepted form, and the SDK sends it exactly as you give it: nothing is trimmed, re-cased, rounded or converted. The currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY, `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters. Leave `payee` out, or give `nil`, when there is no payee. The App Owner Guide ("Amount, currency and payee") has the full rules.
-- A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient#verify` raises `AgentAdmit::ActionFieldsRejectedError` (`invalid_fields`, `description`; a subclass of `IntrospectionError`), and the middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token. The hosted description is on `description` for your own logs; the answer to the agent and the error's message carry the field names only. Before 1.16.0 this answer was a 502.
+- A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient#verify` raises `AgentAdmit::ActionFieldsRejectedError` (`invalid_fields`, `description`; a subclass of `IntrospectionError`), and the middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token. The hosted description is on `description` for your own logs; the answer to the agent and the error's message carry the field names only. Before 1.16.0 this answer was a 502. When the values come from the agent's request, check them in a middleware in front of this one and answer your own 400 there: this middleware runs before your controller's validation, so a badly written amount would otherwise end as that 500.
 - Return `nil` for an action without money. An option that raises, or that returns anything other than `nil`, an `AgentAdmit::ActionMoney`, or a Hash with `amount` and `currency` as non-empty Strings, an optional `payee` String and no other key (String or Symbol keys), fails the call with `AgentAdmit::ActionMoneyOptionError` (HTTP 500 `server_error` from the middleware), and so does a String that is not valid UTF-8 text. The call is not sent. Unlike a summary, the money is not left out silently. A number is refused, not converted: give `"50.00"`, not `50.0`. `ActionController::Parameters` is not a Hash: pick the three values out of it. The answer to the agent is a fixed sentence; what your code raised is on the error's `app_error` and on `env["agentadmit.action_money_error"]`, and not on the error's `cause`.
 - A middleware with a money option also sends the `sha256:` digest of the raw request body, as one with a summary does. The option is called once per call, and the same values go out on every rate-limit retry.
 - Money needs the scope the call exercises: give the middleware `scope_for` (a direct `verify(..., action_money:)` without `scope_used` raises before any request). In a Rails controller, enforce that same scope with `require_scope!` or `require_scope_if_agent!`: when a call carried money and the controller asks for another scope than the middleware declared (`env["agentadmit.scope_used"]`), the action is refused with HTTP 500 `server_error`.
-- On a middleware with a summary or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls your code: HTTP 413 `request_too_large`, and your app does not run. Your web server has received the body by then, so this bounds what the SDK holds, hashes and hands on; your server's own request limit still applies. A body that cannot be read whole (cut short, a `Content-Length` that does not match the bytes, a stream that fails or that an earlier middleware already consumed and that cannot be rewound) is refused too: HTTP 400 `invalid_request` with only a summary, HTTP 500 `server_error` with a money option. A middleware with only a summary has the limit and these checks since 1.16.0; before, such a body was verified without a digest.
+- On a middleware with a summary or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls your code: HTTP 413 `request_too_large`, and your app does not run. Your web server has received the body by then, so this bounds what the SDK holds, hashes and hands on; your server's own request limit still applies. A body that cannot be read whole (cut short, a `Content-Length` that does not match the bytes, a body object without `read`, a stream that fails or that an earlier middleware already consumed and that cannot be rewound) is refused too: HTTP 400 `invalid_request` with only a summary, HTTP 500 `server_error` with a money option. A middleware with only a summary has the limit and these checks since 1.16.0; before, such a body was verified without a digest.
 - The SDK reads the body once. It then sets `env["rack.input"]` to a read-only stream over the bytes it digested, afresh before your summary, before your money option and before your app, so each of them reads the whole body from its start, and the original stream does not have to be rewindable.
 - Rack leaves the raw bytes of a URL-encoded or multipart form in `rack.input`, so a form is digested like any other body. When an earlier middleware has read the body from a stream that cannot be rewound, no raw bytes are left. A request that declared a `Content-Length` is then refused as a body that cannot be read whole (above). One that declared none is refused with HTTP 500 on a middleware with a money option, and your option is not called, when the env shows that a body was there: a form Rack parsed, or a copy of the body under `RAW_POST_DATA` that is not the bytes the SDK read. With only a summary it is verified as before 1.16.0, with the summary and without a digest. A body that was consumed earlier and left no length, parsed form or cached copy cannot be told from an empty one, so mount `AgentAdmit::Middleware` ahead of anything that reads the body.
 - The body is read, within the limit, before `scope_for` runs as well, and `scope_for` gets the same fresh stream as the other two callables.
 - In Rails the Railtie already mounts one `AgentAdmit::Middleware` without options, and the `config.middleware.use` line above adds yours beside it. A middleware without `scope_for`, `action_summary`, `action_money` or `report_outcome` passes a call on without a second verify, and leaves the env as it is, when an AgentAdmit middleware outside it has verified that call and is still handling it (same token, method and path). It passes such a call on once. When a layer between the two calls it again inside the same request (a retry layer, for example), a call that spent a confirmation is refused with HTTP 500 `server_error`, and any other call is verified again. Once the outer middleware has returned, the next call is verified again, also on the same env. When the one without options runs first, it verifies without a scope and yours then verifies with everything; the values on the env are those of yours.
-- With `AgentAdmit::CallerConsent` in front of this middleware, give `required_scope` to only one of the two. `CallerConsent` sends no summary, digest or money, so a confirmation asked for by its own scoped verify would not cover them, and the agent's single-use attestation would be spent there before this middleware's verify. Mount `CallerConsent` without `required_scope` (it then decides consent only) and declare the scope here. This middleware then asks for consent first on its own verify call. Your app runs only when that answer carries a grant, and `env["agentadmit.consent"]` is then the verdict of that answer. A denial, for example because the user switched agent access off in between, is refused with HTTP 403 `consent_not_granted`, and an answer without a verdict with HTTP 503 `consent_unavailable`.
+- Two AgentAdmit middlewares have to be reached on the same fiber when the inner one has no options, from the first call on. On another fiber or thread a call that spent a confirmation is refused with HTTP 500 before your app runs, and any other call is verified again, on a copy of the env. When a layer between the two changes the fiber or the thread, mount only one of them.
+- With `AgentAdmit::CallerConsent` in front of this middleware, give `required_scope` to only one of the two. `CallerConsent` sends no summary, digest or money, so a confirmation asked for by its own scoped verify would not cover them, and the agent's single-use attestation would be spent there before this middleware's verify. Mount `CallerConsent` without `required_scope` (it then decides consent only) and declare the scope here. This middleware then asks for consent first on its own verify call. Your app runs only when that answer carries a grant, and `env["agentadmit.consent"]` is then the verdict of that answer. A denial, for example because the user switched agent access off in between, is refused with HTTP 403 `consent_not_granted`. When the hosted service itself refuses the call because it could not read the consent state, the answer is HTTP 403 with its error `consent_unavailable`; when it accepts the call but the answer carries no verdict, the middleware answers HTTP 503 `consent_unavailable`.
 - Direct callers pass `action_money:` to `IntrospectionClient#verify` (an `ActionMoney` or the same Hash); the same checks run before any request. If your app subclasses `IntrospectionClient` and overrides `verify`, add the `action_money:` keyword: the middleware passes it only on a call that carries money, and an override without it raises `ArgumentError` on such a call.
 - On the retry, give the same three values: a retry whose values differ is refused with `attestation_status: "action_mismatch"`.
 - The `confirmation` and `declined` blocks carry `amount`, `currency` and `payee` as Strings when the action has them, and are unchanged when it has none.
@@ -410,7 +450,7 @@ The AgentAdmit Ruby SDK runs server-side and does not interact with app stores o
 
 ### What the SDK does NOT do
 - Does not collect end-user PII (such as name, email, or device identifiers) on its own -- each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (the scope the middleware declares, the request path without its query string, the HTTP method, the agent's confirmation header, and a digest of the body when a middleware has an action summary or a money option) and the values your app chooses to give it: the action summary text (trimmed and cut to at most 200 UTF-16 code units) and the action money amount, currency and payee (sent unchanged), both of which can name a person
-- Does not perform passive background telemetry or analytics -- network calls occur only during active token validation
+- Does not perform passive background telemetry or analytics -- network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
 - Does not maintain its own persistent local storage
 
 ### What the AgentAdmit hosted service records
@@ -632,53 +672,61 @@ The local `ScopeEnforcement` checks (`require_scope!`, `require_scope_if_agent!`
 
 ### Outcome reporting
 
-Successful verify responses may include `result.audit_row_id`, the hosted
-audit row id for that call. After your handler runs, you can append what your
-app observed:
+Report the calls that change something: a payment, a write, a delete. A read needs no report. The report says what your app says happened; it is not proof that the action happened.
+
+- `executed`: the change is stored.
+- `failed`: the change did not happen.
+- `unknown`: your app cannot tell, for example because a service you called did not answer in time.
+
+**Let the SDK report.** Off unless you ask for it, per middleware:
 
 ```ruby
-client = AgentAdmit::IntrospectionClient.new
-result = client.verify(token, scope_used: "write:payments",
-                       endpoint: request.path, method: request.request_method)
+use AgentAdmit::CallerConsent, required_scope: "create:orders", report_outcome: true
+```
 
-begin
-  # run the app action
-  client.report_outcome(result.audit_row_id,
-                        outcome: "executed",
-                        status_class: "2xx") if result.audit_row_id
-rescue
-  client.report_outcome(result.audit_row_id,
-                        outcome: "failed",
-                        status_class: "5xx") if result.audit_row_id
-  raise
+The option is on `AgentAdmit::CallerConsent` since 1.16.0, and on
+`AgentAdmit::Middleware`, where it covers every route behind the middleware. The
+report goes out after the app has returned its response triple and never changes
+the response. By the HTTP status: below 400 is `executed`, 400 to 499 is
+`failed`, and since 1.16.0 500 to 599 is `unknown`, because a server error does
+not say whether the change was stored (before, it was `failed`, so rows written
+from 1.16.0 on differ). Nothing is reported for a person, for in-app AI, for a
+call a gate refused, or when the app raises. A call that two middlewares share
+has one report. When a layer between them calls the app again, each attempt is a
+call of its own, reported by its own answer. A failed report is one warning.
+
+**Report by hand** with the audit row id of the verified call:
+
+```ruby
+# A failed report must not change the answer your app gives.
+def report(audit_row_id, outcome, status_class = nil)
+  return unless audit_row_id
+
+  AgentAdmit::IntrospectionClient.new.report_outcome(
+    audit_row_id, outcome: outcome, status_class: status_class
+  )
+rescue StandardError => e
+  warn "Outcome report failed: #{e.message}"
 end
+
+# In your job, when it ends. Keep request.env["agentadmit.audit_row_id"] with the job.
+report(job.audit_row_id, "executed", "2xx")
 ```
 
-`outcome` must be `"executed"`, `"failed"`, or `"unknown"`. `unknown` is
-only for an explicit "we cannot truthfully classify this" case; it is never
-chosen automatically. `status_class` may be `"1xx"` through `"5xx"` or `nil`.
-Outcome rows report what the app observed after verification; they are not
-independent proof of execution.
+`outcome` is `"executed"`, `"failed"` or `"unknown"`; `status_class` is optional,
+`"1xx"` through `"5xx"`.
 
-Rack middleware can do the common status mapping for you:
+Report by hand, and leave the option off, in these cases:
 
-```ruby
-use AgentAdmit::Middleware,
-    scope_for: "write:payments",
-    action_summary: ->(env) { "Pay Alex $50" },
-    report_outcome: true
-```
+- **Queued and slow work.** If the route only accepts the job, answer the agent "accepted" and keep the audit row id with the job. Report when the job ends. Never report `executed` for work that is only queued: the first report stands, and a different one for the same call is refused with 409.
+- **A route that can fail after its write is stored.** The option can only say `unknown` for a server error. Your app may know that the change is stored: then report `executed` yourself.
+- **A gate of your own.** If your code calls `IntrospectionClient#verify` itself, report with `result.audit_row_id`.
 
-With `report_outcome: true`, the middleware reports only after the downstream
-Rack app returns a response triple and the status has an observable class.
-Statuses below 400 report `"executed"`; statuses 400 and above report
-`"failed"`. If the app raises, aborts before returning a triple, returns no
-observable status, or verify did not include `audit_row_id`, the middleware
-does not guess. Reporting errors are logged and never replace the app's
-response.
+`report_outcome` raises when the report fails, so rescue it as above: an uncaught one would turn a stored change into an error answer. Since 1.16.0 a report also fails when the hosted service answers with a success status but does not name the stored row: the report may have been stored then. Sending the same outcome and status class again is safe, because it returns the row that is already there. The SDK sends a report once and does not retry it.
 
 For downstream code, the Rack env includes `env["agentadmit.audit_row_id"]`
-when the hosted service returned one.
+when the hosted service returned one, behind either middleware (behind
+`CallerConsent` since 1.16.0).
 
 ### Replay receipts
 
