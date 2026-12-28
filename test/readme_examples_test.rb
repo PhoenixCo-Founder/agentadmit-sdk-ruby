@@ -32,9 +32,13 @@ class ReadmeExamplesTest < Minitest::Test
       def use(middleware, only:, **options) = stack << [middleware, options, only]
       def before_action(filter, only:) = filters << [filter, only]
 
-      def dispatch(env, hosted)
-        run = ->(e) { new(e).process }
-        app = stack.reverse.reduce(run) do |inside, (middleware, options, _only)|
+      # `only:` as Rails reads it: one action or a list.
+      def for_action?(only, action) = Array(only).include?(action)
+
+      def dispatch(action, env, hosted)
+        run = ->(e) { new(e).process(action) }
+        mounted = stack.select { |_, _, only| for_action?(only, action) }
+        app = mounted.reverse.reduce(run) do |inside, (middleware, options, _only)|
           middleware.new(inside, **options).tap do |m|
             client = AgentAdmit::IntrospectionClient.new
             client.define_singleton_method(:build_http) { |_uri| hosted }
@@ -51,8 +55,10 @@ class ReadmeExamplesTest < Minitest::Test
 
     def render(json:, status:) = @answer = [{ unauthorized: 401, forbidden: 403 }.fetch(status, 500), {}, [JSON.generate(json)]]
 
-    def process
-      self.class.filters.each do |filter, _only|
+    def process(action)
+      self.class.filters.each do |filter, only|
+        next unless self.class.for_action?(only, action)
+
         instance_exec(&filter)
         return answer if answer
       end
@@ -94,9 +100,10 @@ class ReadmeExamplesTest < Minitest::Test
   end
 
   # The printed classes, in a module of their own.
-  def payments_controller(leave_out: nil)
+  def payments_controller(leave_out: nil, change: nil)
     code = README[/```ruby\n(# app\/lib\/confirm_hooks\.rb.*?)```/m, 1]
     code = code.sub(leave_out) { "" } if leave_out
+    code = code.sub(*change) if change
     space = Module.new
     space.const_set(:ApplicationController, Class.new(Controller))
     space.module_eval(code, "README.md")
@@ -107,7 +114,7 @@ class ReadmeExamplesTest < Minitest::Test
     hosted = Hosted.new(consent)
     env = { "PATH_INFO" => "/api/payments", "REQUEST_METHOD" => "POST", "HTTP_AUTHORIZATION" => "Bearer ag_at_one",
             "CONTENT_LENGTH" => BODY.bytesize.to_s, "rack.input" => StringIO.new(BODY) }
-    [controller.dispatch(env, hosted)[0], hosted.verifies, controller.ran]
+    [controller.dispatch(:create, env, hosted)[0], hosted.verifies, controller.ran]
   end
 
   def test_the_payment_route_checks_consent_and_keeps_the_money
@@ -122,6 +129,12 @@ class ReadmeExamplesTest < Minitest::Test
   def test_an_owner_who_switched_agents_off_is_asked_first
     status, verifies, ran = pay(payments_controller, consent: false)
     assert_equal [403, 1, nil], [status, verifies.length, ran]
+  end
+
+  # What the denial above rests on: a consent gate for another action is none here.
+  def test_the_denial_comes_from_the_consent_gate_of_this_action
+    moved = payments_controller(change: ["CallerConsent, only: :create", "CallerConsent, only: :update"])
+    assert_equal 201, pay(moved, consent: false)[0]
   end
 
   def test_the_action_refuses_a_call_without_the_money_middleware

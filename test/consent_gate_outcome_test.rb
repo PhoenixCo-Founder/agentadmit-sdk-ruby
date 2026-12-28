@@ -201,6 +201,12 @@ class ConsentGateOutcomeTest < Minitest::Test
     assert_equal ["row-1 failed 4xx"], @hosted.outcomes
   end
 
+  def test_a_503_behind_the_reporting_gate_is_unknown
+    down = ->(_env) { [503, {}, []] }
+    assert_equal 503, consent(down, report_outcome: true).call(env)[0]
+    assert_equal ["row-1 unknown 5xx"], @hosted.outcomes
+  end
+
   def test_a_consent_gate_without_a_scope_does_not_answer_for_one
     consent(scope(answer(200)), required_scope: nil).call(env)
     assert_equal 2, @hosted.verifies.length
