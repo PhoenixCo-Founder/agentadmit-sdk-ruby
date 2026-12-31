@@ -71,6 +71,67 @@ module AgentAdmit
     end
 
     ##
+    # What {CallerConsent}'s own verify call asked and got (1.16.0), shared by
+    # every record of that call: a {Middleware} further in that would ask
+    # nothing new goes by it. The audit row has one report,
+    # when any of them asks for one, by the answer of the run of the app this
+    # call was verified for ({#reports?}).
+    #
+    class ConsentedVerify
+      attr_reader :audit_row_id
+
+      def initialize(env, scope:, audit_row_id:)
+        @scope = scope
+        @attestation = IntrospectionClient.action_attestation_from_env(env)
+        @audit_row_id = audit_row_id
+        @lock = Mutex.new
+        @report = false
+        @entered = 0
+        @settled = false
+      end
+
+      # Whether a verify call for this scope (nil or empty: none declared)
+      # would ask nothing new.
+      def answers?(scope)
+        nil.equal?(scope) || (String === scope && (scope.empty? || scope == @scope))
+      end
+
+      def same_attestation?(env)
+        @attestation == IntrospectionClient.action_attestation_from_env(env)
+      end
+
+      ##
+      # A middleware starts its run of the app for this call. Runs of one call
+      # are nested, so the last to start is the innermost, and what every one
+      # of them wants is known by then.
+      #
+      # @return [Integer, nil] its place, for {#reports?}; nil once the run
+      #   that decides the report is over: this call answers for no other
+      #
+      def enter(report:)
+        @lock.synchronize do
+          next if @settled
+
+          @report ||= report
+          @entered += 1
+        end
+      end
+
+      # Whether the middleware at this place, whose run is over, reports the
+      # call: the innermost does, by the answer it got. A layer further out
+      # may have run the app again, on a call with an audit row of its own,
+      # and may be done before this one is.
+      def reports?(place)
+        @lock.synchronize do
+          next false unless place == @entered
+
+          @settled = true
+          @report
+        end
+      end
+    end
+
+    ##
     # The record of an accepted verification (`agentadmit.verified_call`):
     # also copies of the method and the path, and whether the call spent a
     # confirmation. It is good for one dispatch. The {Middleware} that takes
@@ -78,8 +139,12 @@ module AgentAdmit
     # its own downstream call only ({RequestState.during_passed_call}).
     #
     class VerifiedCall < TokenRecord
-      def initialize(env, token, confirmed:)
+      # The {ConsentedVerify} behind this call, nil when {Middleware} made it.
+      attr_reader :consented
+
+      def initialize(env, token, confirmed:, consented: nil)
         super(token)
+        @consented = consented
         @method    = env["REQUEST_METHOD"].to_s.dup.freeze
         @path      = env["PATH_INFO"].to_s.dup.freeze
         @confirmed = confirmed
@@ -88,23 +153,37 @@ module AgentAdmit
       end
 
       ##
-      # @return [Symbol] :pass_on the first time the call is dispatched; after
-      #   that :refuse when the call spent a confirmation (one
+      # Taking the call and becoming the one that reports it are one step: a
+      # middleware further out that is done in between would report the call
+      # too, by the answer of another run.
+      #
+      # @param report [Boolean] whether the {Middleware} wants the call reported
+      # @return [Array] :pass_on and its place ({ConsentedVerify#enter}; nil
+      #   without a consented call) the first time the call is dispatched;
+      #   after that :refuse when the call spent a confirmation (one
       #   confirmation, one run of the app) and :verify when it did not;
       #   :verify for any other call
       #
-      def take(env, token)
-        return :verify unless for?(token) && @method == env["REQUEST_METHOD"].to_s &&
-                              @path == env["PATH_INFO"].to_s
+      def take(env, token, report:)
+        return [:verify] unless same_call?(env, token)
 
-        first = @lock.synchronize { !@taken && (@taken = true) }
-        return :pass_on if first
+        @lock.synchronize do
+          unless @taken
+            @taken = true
+            place = @consented&.enter(report: report)
+            return [:pass_on, place] if place || @consented.nil?
+          end
+        end
+        [@confirmed ? :refuse : :verify]
+      end
 
-        @confirmed ? :refuse : :verify
+      def same_call?(env, token)
+        for?(token) && @method == env["REQUEST_METHOD"].to_s && @path == env["PATH_INFO"].to_s &&
+          (@consented.nil? || @consented.same_attestation?(env))
       end
 
       def next_call(env, token)
-        VerifiedCall.new(env, token, confirmed: @confirmed)
+        VerifiedCall.new(env, token, confirmed: @confirmed, consented: @consented)
       end
     end
 
@@ -164,8 +243,9 @@ module AgentAdmit
     # passes the call on unverified only while this block runs, once, and
     # only for the same token, method and path.
     #
-    def during_verified_call(env, token, confirmed:, &app)
-      during(env, "agentadmit.verified_call", VerifiedCall.new(env, token, confirmed: confirmed), &app)
+    def during_verified_call(env, token, confirmed:, consented: nil, &app)
+      record = VerifiedCall.new(env, token, confirmed: confirmed, consented: consented)
+      during(env, "agentadmit.verified_call", record, &app)
     end
 
     # Run the downstream app while the consent verdict on the env holds for
@@ -207,11 +287,46 @@ module AgentAdmit
       env.delete(key) if env[key].equal?(record)
     end
 
-    # What a {Middleware} mounted without options does with this call: see
-    # {VerifiedCall#take}.
-    def take_verified_call(env, token)
+    # What a {Middleware} that would ask nothing new does with this call, and
+    # its place: see {VerifiedCall#take}.
+    def take_verified_call(env, token, report:)
       record = current_call(env)
-      record.instance_of?(VerifiedCall) ? record.take(env, token) : :verify
+      record.instance_of?(VerifiedCall) ? record.take(env, token, report: report) : [:verify]
+    end
+
+    # The {ConsentedVerify} of the CallerConsent that is handling this very
+    # call, or nil.
+    def consented_verify(env, token)
+      record = current_call(env)
+      record.consented if record.instance_of?(VerifiedCall) && record.same_call?(env, token)
+    end
+
+    # The AgentAdmit keys on the env, to be put back by {restore}.
+    def snapshot(env)
+      env.slice(*AGENT_KEYS, *CONSENT_KEYS)
+    end
+
+    def restore(env, keys)
+      clear_all(env)
+      env.update(keys)
+    end
+
+    ##
+    # Report a verified call by the Rack response the app returned. A report
+    # that failed is one warning and never replaces the response. Nothing
+    # without an audit row id or an observable response triple.
+    #
+    def report_response(client, audit_row_id, response)
+      return unless audit_row_id
+      return unless response.is_a?(Array) && response.length >= 3
+
+      status_class = IntrospectionClient.status_class_for(response[0])
+      outcome = IntrospectionClient.outcome_for_status(response[0])
+      return unless status_class && outcome
+
+      client.report_outcome(audit_row_id, outcome: outcome, status_class: status_class)
+    rescue StandardError => e
+      warn "[AgentAdmit] Outcome report failed: #{e.message}"
     end
 
     # A Rack response with a JSON body. Rack 3 wants lowercase header names.

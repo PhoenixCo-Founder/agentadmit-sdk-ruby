@@ -132,7 +132,11 @@ module AgentAdmit
       end
 
       def outcome_for_status(status)
-        status_class_for(status) ? (Integer(status) < 400 ? "executed" : "failed") : nil
+        return nil unless status_class_for(status)
+
+        code = Integer(status)
+        # 1.16.0: a server error does not say whether the action happened.
+        code < 400 ? "executed" : (code < 500 ? "failed" : "unknown")
       rescue ArgumentError, TypeError
         nil
       end
@@ -674,11 +678,18 @@ module AgentAdmit
               data["error_description"] || data["error"] || "Outcome report returned #{response.code}"
       end
 
-      begin
+      receipt = begin
         JSON.parse(response.body.to_s)
       rescue JSON::ParserError
-        raise IntrospectionError, "Outcome report response is not valid JSON"
+        nil
       end
+      row = receipt["outcome_row_id"] if receipt.is_a?(Hash)
+      # The hosted service names the row it stored and repeats the outcome.
+      unless row.is_a?(String) && row.match?(/[^[:space:]\x00]/) && receipt["outcome"] == outcome
+        raise IntrospectionError,
+              "Outcome report returned #{response.code} with an unreadable receipt; it may have been stored"
+      end
+      receipt
     end
 
     CALLER_CLASSES = %w[human_session in_app_ai external_agent].freeze
@@ -723,11 +734,17 @@ module AgentAdmit
       end
 
       # 2xx -- parse strictly; a garbage body must not read as an empty verdict.
-      begin
+      verdict = begin
         JSON.parse(response.body.to_s)
       rescue JSON::ParserError
         raise IntrospectionError, "Consent check response is not valid JSON"
       end
+      # 1.16.0: an answer that states no true or false is no answer.
+      unless verdict.is_a?(Hash) && [true, false].include?(verdict["granted"])
+        raise IntrospectionError, "Consent check response carries no verdict"
+      end
+
+      verdict
     end
 
     private
