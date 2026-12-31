@@ -408,7 +408,7 @@ module AgentAdmit
     #   description of THIS action, shown to the human on the hosted
     #   confirmation page and committed into the signature. Trimmed and
     #   capped at 200 characters. AgentAdmit does not verify the summary
-    #   against the request; it proves what the human was shown.
+    #   against the request; the signature commits to the text.
     # @param action_money [ActionMoney, Hash, nil] SDK 1.16.0: the amount,
     #   currency and payee your app reports for a confirm-each-time action
     #   that moves money, sent as action_amount, action_currency and

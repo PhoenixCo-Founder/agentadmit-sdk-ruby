@@ -466,7 +466,7 @@ All rights reserved. Patent pending.
 alerts = AgentAdmit::AlertsClient.new
 ```
 
-Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`.
+Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_ATTEMPTS`, `ALERT_TYPE_BURST_PATTERN`, `ALERT_TYPE_STALE_REACTIVATION`, `ALERT_TYPE_NEW_SCOPE_USAGE`, `ALERT_TYPE_REVOKED_CONNECTION_ATTEMPT`. The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
 
 ### Configure
 
@@ -474,10 +474,12 @@ Six alert type constants: `ALERT_TYPE_VOLUME_SPIKE`, `ALERT_TYPE_FAILED_SCOPE_AT
 alerts.configure_alerts(
   app_id: 'app_abc123',
   alert_type: AgentAdmit::AlertsClient::ALERT_TYPE_VOLUME_SPIKE,
-  enabled: true, threshold_value: 100, threshold_window_minutes: 5,
-  kill_switch_enabled: true,
+  enabled: true, threshold_value: 3, threshold_window_minutes: 60,
+  kill_switch_enabled: true, kill_switch_threshold_value: 10
 )
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Events
 
