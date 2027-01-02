@@ -106,8 +106,8 @@ module AgentAdmit
   # strictly-typed block describing it.
   #
   # The agent hands `confirmation["action_session_url"]` to the human. Only a
-  # user-verified passkey on that hosted page produces an attestation; the
-  # agent cannot complete the ceremony itself. The agent then retries the
+  # signature from a passkey already on file for that user produces an
+  # attestation; the link alone confirms nothing. The agent then retries the
   # SAME request with the header
   # `X-AgentAdmit-Action-Attestation: <action_session_id>`, which the SDK
   # forwards as `action_attestation_id` on the next verify.

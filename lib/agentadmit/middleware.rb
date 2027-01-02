@@ -119,7 +119,9 @@ module AgentAdmit
     #   Alex $50"). A Proc (env -> String or nil) or a static String; a block
     #   is accepted as an alternative. Supplying one also turns on the raw
     #   request-body digest for this middleware. AgentAdmit does not verify
-    #   the summary against the request; it proves what the human was shown.
+    #   the summary against the request; the signature commits to the text as
+    #   sent: trimmed, at most 200 UTF-16 code units, and left out when the
+    #   Proc raises.
     #
     # @param action_money [Proc, ActionMoney, Hash, nil] 1.16.0: the amount,
     #   currency and payee your app reports for a call that moves money. A
